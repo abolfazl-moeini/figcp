@@ -778,6 +778,235 @@ describe("SerialPluginExecutor", () => {
     assert.equal(commits, 1);
   });
 
+  it("preserves proxies for array callback and identity-search arguments", async () => {
+    let commits = 0;
+    const first = { id: "1:2", type: "TEXT", name: "first" };
+    const second = { id: "1:3", type: "TEXT", name: "second" };
+    const node = { id: "1:1", type: "FRAME", children: [first, second] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const children = figma.getNodeById("1:1").children;
+       const reduced = children.reduce((acc, _child, index) => {
+         if (index === 0) acc.name = "reduced";
+         return acc;
+       }, children[0]);
+       children.forEach(function () { this.name = "this-arg"; }, children[1]);
+       return [
+         children.includes(children[0]),
+         children.indexOf(children[1]),
+         children.lastIndexOf(children[0]),
+         reduced.name,
+         children[1].name
+       ];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, [true, 1, 0, "reduced", "this-arg"]);
+    assert.equal(first.name, "reduced");
+    assert.equal(second.name, "this-arg");
+    assert.equal(commits, 1);
+  });
+
+  it("deeply unwraps proxy-backed arrays before native property assignment", async () => {
+    let commits = 0;
+    let received: unknown;
+    const child = { id: "1:2", type: "TEXT", name: "child" };
+    const page = {
+      get selection() { return []; },
+      set selection(value: unknown) { received = value; },
+    };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    const mockFigma = {
+      currentPage: page,
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `figma.currentPage.selection = figma.getNodeById("1:1").children.map((child) => child);`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    assert.ok(Array.isArray(received));
+    assert.equal((received as unknown[])[0], child);
+    assert.equal(commits, 1);
+  });
+
+  it("returns plain serializable arrays instead of live guarded proxies", async () => {
+    const child: { id: string; type: string; name: string; parent: unknown } = {
+      id: "1:2", type: "TEXT", name: "child", parent: null,
+    };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    child.parent = node;
+    const mockFigma = { getNodeById: () => node };
+    const res = await new SerialPluginExecutor().execute(
+      `return figma.getNodeById("1:1").children;`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.doesNotThrow(() => JSON.stringify(res.result));
+      assert.deepEqual(res.result, [{ id: "1:2", name: "child", type: "TEXT" }]);
+    }
+  });
+
+  it("mirrors normalized attributes for partial property descriptors", async () => {
+    let commits = 0;
+    const node = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "name", { value: "after" });
+       return Object.getOwnPropertyDescriptor(node, "name");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.deepEqual(res.result, {
+        value: "after",
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    assert.equal(node.name, "after");
+    assert.equal(commits, 1);
+  });
+
+  it("rejects incompatible object descriptors before mutating native nodes", async () => {
+    let commits = 0;
+    const node: any = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "meta", { value: { tag: "x" } });`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.equal(Object.hasOwn(node, "meta"), false);
+    assert.equal(commits, 0);
+  });
+
+  it("rejects incompatible function descriptors before mutating native nodes", async () => {
+    let commits = 0;
+    const node: any = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "handler", { value: () => "handled" });`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.equal(Object.hasOwn(node, "handler"), false);
+    assert.equal(commits, 0);
+  });
+
+  it("accepts proxy-valued descriptors when identity remains compatible", async () => {
+    let commits = 0;
+    const child = { id: "1:2", type: "TEXT", name: "child" };
+    const node: any = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: (id: string) => id === "1:1" ? node : child,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const child = figma.getNodeById("1:2");
+       Object.defineProperty(node, "meta", { value: child });
+       return [node.meta === child, node.meta.name];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, [true, "child"]);
+    assert.equal(node.meta, child);
+    assert.equal(commits, 1);
+  });
+
+  it("rejects incompatible object transitions before mutating native nodes", async () => {
+    let commits = 0;
+    const node: any = { id: "1:1", type: "FRAME", meta: { tag: "before" } };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "meta", {
+         value: { tag: "after" },
+         writable: false,
+         configurable: false
+       });`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(node.meta, { tag: "before" });
+    assert.equal(commits, 0);
+  });
+
+  it("allows non-writable descriptors that retain existing object identity", async () => {
+    let commits = 0;
+    const meta = { tag: "stable" };
+    const node: any = { id: "1:1", type: "FRAME", meta };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "meta", { writable: false, configurable: false });
+       return node.meta.tag;`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.equal(res.result, "stable");
+    assert.equal(node.meta, meta);
+    assert.equal(commits, 1);
+  });
+
+  it("preserves object-valued fromIndex arguments for identity searches", async () => {
+    let commits = 0;
+    const child = { id: "1:2", type: "TEXT", name: "before" };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const children = figma.getNodeById("1:1").children;
+       const fromIndex = {
+         node: children[0],
+         valueOf() { this.node.name = "after"; return 0; }
+       };
+       return children.indexOf(children[0], fromIndex);`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.equal(res.result, 0);
+    assert.equal(child.name, "after");
+    assert.equal(commits, 1);
+  });
+
   it("guards frozen array elements without violating proxy invariants", async () => {
     let commits = 0;
     const child = { id: "1:2", type: "TEXT", name: "before" };

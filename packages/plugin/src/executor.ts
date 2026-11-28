@@ -38,7 +38,12 @@ export function safeSerialize(value: unknown, maxDepth = 6, seen = new WeakSet<o
   if (Array.isArray(value)) {
     if (seen.has(value)) return "[Circular]";
     seen.add(value);
-    const result = value.map((item) => safeSerialize(item, maxDepth - 1, seen));
+    const result = new Array(value.length);
+    for (let index = 0; index < value.length; index++) {
+      if (index in value) {
+        result[index] = safeSerialize(value[index], maxDepth - 1, seen);
+      }
+    }
     seen.delete(value);
     return result;
   }
@@ -122,6 +127,38 @@ const MUTATING_METHOD_RE =
 
 const REPARENT_METHODS = new Set(["appendChild", "insertChild"]);
 
+const ARRAY_CALLBACK_METHODS = new Set([
+  "every", "filter", "find", "findIndex", "findLast", "findLastIndex",
+  "flatMap", "forEach", "map", "reduce", "reduceRight", "some",
+]);
+
+const ARRAY_IDENTITY_SEARCH_METHODS = new Set(["includes", "indexOf", "lastIndexOf"]);
+
+const isNonConfigurableDescriptorCompatible = (
+  current: PropertyDescriptor,
+  next: PropertyDescriptor,
+): boolean => {
+  if (current.configurable) return true;
+  if (next.configurable === true) return false;
+  if (next.enumerable !== undefined && next.enumerable !== current.enumerable) return false;
+  if ("value" in current) {
+    if ("get" in next || "set" in next) return false;
+    if (next.writable === true && current.writable !== true) return false;
+    if (
+      "value" in next &&
+      current.writable !== true &&
+      !Object.is(next.value, current.value)
+    ) {
+      return false;
+    }
+  } else {
+    if ("value" in next || "writable" in next) return false;
+    if ("get" in next && next.get !== current.get) return false;
+    if ("set" in next && next.set !== current.set) return false;
+  }
+  return true;
+};
+
 function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
   if (typeof Proxy !== "function" || target === null || typeof target !== "object") {
     return target;
@@ -142,6 +179,16 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
       current = proxyToTarget.get(current) as object;
     }
     if (current !== val) {
+      const cached = memo.get(current);
+      if (cached !== undefined) return cached;
+      if (Array.isArray(current)) {
+        const res: unknown[] = [];
+        memo.set(current, res);
+        for (const item of current) {
+          res.push(unwrap(item, memo));
+        }
+        return res;
+      }
       return current;
     }
 
@@ -209,7 +256,16 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         throw new Error("Plugin script aborted after timeout");
       }
       const argMemo = new WeakMap<object, unknown>();
-      const unwrappedArgs = args.map((arg) => unwrap(arg, argMemo));
+      const unwrappedArgs = args.map((arg, index) => {
+        if (
+          Array.isArray(owner) &&
+          ((ARRAY_CALLBACK_METHODS.has(propName) && index === 1) ||
+            ARRAY_IDENTITY_SEARCH_METHODS.has(propName))
+        ) {
+          return arg;
+        }
+        return unwrap(arg, argMemo);
+      });
       const reparentRecords: ReparentedNodeRecord[] = [];
       if (MUTATING_METHOD_RE.test(propName)) {
         state.mutated = true;
@@ -307,26 +363,50 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         if (state.aborted) {
           throw new Error("Plugin script aborted after timeout");
         }
-        state.mutated = true;
-        if (!isCreatedTarget(obj)) {
-          state.mutatedOutsideCreatedResources = true;
-        }
         const rawDescriptor =
           "value" in descriptor
             ? { ...descriptor, value: unwrap(descriptor.value) }
             : descriptor;
-        const defined = Reflect.defineProperty(obj, prop, rawDescriptor);
-        if (defined) {
-          const currentDescriptor = Reflect.getOwnPropertyDescriptor(obj, prop);
-          const targetDescriptor =
-            "value" in rawDescriptor
-              ? { ...rawDescriptor, value: wrapPropertyValue(rawDescriptor.value, prop, obj) }
-              : currentDescriptor && "value" in currentDescriptor
-                ? { ...rawDescriptor, value: wrapPropertyValue(currentDescriptor.value, prop, obj) }
-                : rawDescriptor;
-          Reflect.defineProperty(_innerTarget, prop, targetDescriptor);
+        const existingDescriptor = Reflect.getOwnPropertyDescriptor(obj, prop);
+        if (!existingDescriptor && !Object.isExtensible(obj)) return false;
+
+        // Validate against a plain descriptor simulation first. This preserves
+        // native object state when wrapping a value would violate Proxy
+        // non-configurable/non-writable identity invariants.
+        const simulation = {};
+        if (existingDescriptor) {
+          Reflect.defineProperty(simulation, prop, existingDescriptor);
         }
-        return defined;
+        if (!Reflect.defineProperty(simulation, prop, rawDescriptor)) return false;
+        const resultingDescriptor = Reflect.getOwnPropertyDescriptor(simulation, prop);
+        if (!resultingDescriptor) return false;
+        const targetDescriptor =
+          "value" in resultingDescriptor
+            ? {
+                ...resultingDescriptor,
+                value: wrapPropertyValue(resultingDescriptor.value, prop, obj),
+              }
+            : resultingDescriptor;
+        if (!isNonConfigurableDescriptorCompatible(targetDescriptor, descriptor)) {
+          return false;
+        }
+        const currentTargetDescriptor = Reflect.getOwnPropertyDescriptor(_innerTarget, prop);
+        if (
+          currentTargetDescriptor &&
+          !isNonConfigurableDescriptorCompatible(currentTargetDescriptor, targetDescriptor)
+        ) {
+          return false;
+        }
+        if (!currentTargetDescriptor && !Object.isExtensible(_innerTarget)) return false;
+
+        const defined = Reflect.defineProperty(obj, prop, rawDescriptor);
+        if (!defined) return false;
+        state.mutated = true;
+        if (!isCreatedTarget(obj)) {
+          state.mutatedOutsideCreatedResources = true;
+        }
+        Reflect.defineProperty(_innerTarget, prop, targetDescriptor);
+        return true;
       },
       has(_innerTarget, prop) {
         return prop in obj;
