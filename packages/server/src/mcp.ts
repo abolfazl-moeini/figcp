@@ -164,7 +164,7 @@ function compareSemver(a: string, b: string): number {
 export function createFigcpMcpServer(transport: TransportNode): McpServer {
   const server = new McpServer({
     name: "figcp",
-    version: "0.4.0",
+    version: "0.4.1",
   });
 
   server.tool(

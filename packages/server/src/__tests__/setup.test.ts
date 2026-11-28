@@ -320,7 +320,7 @@ describe("CLI --setup installer", () => {
     }
   });
 
-  it("re-bakes the port into installed manifest devAllowedDomains without dropping loopback families", () => {
+  it("strips 127.0.0.1 and re-bakes the port into installed manifest devAllowedDomains", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "figcp-setup-manifest-"));
     const fakeDist = mkdtempSync(join(tmpdir(), "figcp-dist-manifest-"));
 
@@ -344,8 +344,6 @@ describe("CLI --setup installer", () => {
         networkAccess?: { allowedDomains?: string[]; devAllowedDomains?: string[] };
       };
       assert.deepEqual(installed.networkAccess?.devAllowedDomains, [
-        "http://127.0.0.1:2026",
-        "ws://127.0.0.1:2026",
         "http://localhost:2026",
         "ws://localhost:2026",
       ]);
