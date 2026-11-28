@@ -3,6 +3,8 @@ import {
   DesignSystemSnapshotSchema,
   MIN_COMPATIBLE_PLUGIN_VERSION,
   ExportNodeAssetsResultSchema,
+  FigmaStatusResultSchema,
+  FigmaUndoResultSchema,
   GetDesignContextResultSchema,
   InspectNodeBoundsResultSchema,
   normalizeNodeId,
@@ -243,12 +245,34 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         };
       }
 
+      const parsed = FigmaStatusResultSchema.safeParse(response.result);
+      if (!parsed.success) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  name: "ValidationError",
+                  message: `Invalid figma_status payload: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
       const result = {
         role: transport.role,
         port: transport.port,
         connectedFiles,
-        activeDocument: response.result,
-        ...((response.result as any)?.selectionCount !== undefined ? { selection: (response.result as any).selection, selectionCount: (response.result as any).selectionCount } : {}),
+        activeDocument: parsed.data,
+        ...(parsed.data.selectionCount !== undefined
+          ? { selection: parsed.data.selection, selectionCount: parsed.data.selectionCount }
+          : {}),
         ...(pluginSkewWarning ? { pluginSkewWarning } : {}),
       };
 
@@ -475,8 +499,28 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         };
       }
 
+      const parsed = FigmaUndoResultSchema.safeParse(response.result);
+      if (!parsed.success) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  name: "ValidationError",
+                  message: `Invalid figma_undo payload: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
       return {
-        content: [{ type: "text", text: JSON.stringify(response.result, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(parsed.data, null, 2) }],
       };
     },
   );
@@ -488,12 +532,13 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
       nodeId: z.string().optional().describe("Target node ID ('5031:4449'). Defaults to current selection."),
       fileKey: z.string().optional().describe("Target Figma fileKey when multiple files are connected."),
       maxDepth: z.number().int().min(0).max(10).optional().describe("Maximum subtree traversal depth (default 6)."),
+      maxNodes: z.number().int().min(1).max(5000).optional().default(2000).describe("Maximum number of nodes summarized (default 2000). Truncation is reported explicitly."),
       includeScreenshot: z.boolean().optional().describe("Capture reference PNG screenshot of the design context root."),
       screenshotScale: z.number().min(0.5).max(4).optional().describe("PNG export scale factor (default 2)."),
       workspaceDir: z.string().optional().describe("Frontend workspace directory to search for figcp.map.json (defaults to server cwd)."),
       exportUiLevelDir: z.string().optional().describe("Optional directory path to write spec.json and reference.png ready for ui-level."),
     },
-    async ({ nodeId, fileKey, maxDepth, includeScreenshot, screenshotScale, workspaceDir, exportUiLevelDir }) => {
+    async ({ nodeId, fileKey, maxDepth, maxNodes, includeScreenshot, screenshotScale, workspaceDir, exportUiLevelDir }) => {
       const normalized = nodeId ? normalizeNodeId(nodeId) : undefined;
       const effectiveScreenshot = includeScreenshot ?? Boolean(exportUiLevelDir);
       const effectiveScale = screenshotScale ?? 2;
@@ -502,6 +547,7 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         params: {
           ...(normalized ? { nodeId: normalized } : {}),
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          maxNodes,
           ...(effectiveScreenshot ? { includeScreenshot: true } : {}),
           ...(screenshotScale !== undefined ? { screenshotScale } : {}),
         },
@@ -535,7 +581,12 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         };
       }
 
-      const rawResult = parsed.data as unknown as { root: DesignContextNode; screenshotBase64?: string };
+      const rawResult = parsed.data as unknown as {
+        root: DesignContextNode;
+        screenshotBase64?: string;
+        truncated?: boolean;
+        truncatedNodeCount?: number;
+      };
       const rootNode = rawResult.root;
 
       // 1. Resolve Code Connect mappings (figcp.map.json)
@@ -654,11 +705,17 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         root: rootNode,
         codeConnectMapLoaded: Boolean(codeConnectMap),
         uiLevel: uiLevelMeta,
+        ...(rawResult.truncated
+          ? { truncated: true, truncatedNodeCount: rawResult.truncatedNodeCount ?? 0 }
+          : {}),
       };
 
       const spilled = spillLargePayload("get_design_context", payload, 65_536, undefined, {
         codeConnectMapLoaded: Boolean(codeConnectMap),
         uiLevel: uiLevelMeta,
+        ...(rawResult.truncated
+          ? { truncated: true, truncatedNodeCount: rawResult.truncatedNodeCount ?? 0 }
+          : {}),
       });
       const content: Array<
         | { type: "text"; text: string }

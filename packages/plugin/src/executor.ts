@@ -96,6 +96,7 @@ function formatLogArg(arg: unknown): string {
 interface ExecutionState {
   aborted: boolean;
   mutated: boolean;
+  mutatedOutsideCreatedResources: boolean;
   checkpointAttempted: boolean;
   createdResources: Array<{ kind: string; target: { remove?: () => void; removed?: boolean } }>;
 }
@@ -104,17 +105,10 @@ const CREATION_METHODS = new Set([
   "createFrame", "createText", "createRectangle", "createEllipse", "createComponent", "createVector", "createLine", "createPolygon", "createStar", "createSection", "createBooleanOperation", "createPage", "createNodeFromSvg", "createInstance", "clone", "createPaintStyle", "createTextStyle", "createEffectStyle", "createVariable", "createVariableCollection",
 ]);
 
-const proxyToRawTarget = new WeakMap<object, unknown>();
-function unwrapProxyValue(val: unknown): unknown {
-  let cur = val;
-  while (typeof cur === "object" && cur !== null && proxyToRawTarget.has(cur)) {
-    cur = proxyToRawTarget.get(cur);
-  }
-  return cur;
-}
-
 const MUTATING_METHOD_RE =
   /^(create|append|insert|remove|resize|set|add|combine|group|ungroup|delete|rename|boolean|flatten|detach|swap|commit|trigger|clone|importComponentByKeyAsync)/i;
+
+const REPARENT_METHODS = new Set(["appendChild", "insertChild"]);
 
 function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
   if (typeof Proxy !== "function" || target === null || typeof target !== "object") {
@@ -127,11 +121,10 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
   const cache = new WeakMap<object, unknown>();
   const proxyToTarget = new WeakMap<object, unknown>();
 
-  const unwrap = (val: unknown, seen = new WeakSet<object>()): unknown => {
+  const unwrap = (val: unknown, memo = new WeakMap<object, unknown>()): unknown => {
     if (val === null || typeof val !== "object") return val;
-    if (seen.has(val)) return val;
 
-    // If it's a proxy, extract the underlying target directly
+    // If it's a proxy, extract the underlying target directly.
     let current = val;
     while (typeof current === "object" && current !== null && proxyToTarget.has(current)) {
       current = proxyToTarget.get(current) as object;
@@ -140,88 +133,162 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
       return current;
     }
 
+    const cached = memo.get(val);
+    if (cached !== undefined) return cached;
+
     if (Array.isArray(val)) {
-      seen.add(val);
-      return val.map((item) => unwrap(item, seen));
+      const res: unknown[] = [];
+      memo.set(val, res);
+      for (const item of val) {
+        res.push(unwrap(item, memo));
+      }
+      return res;
     }
 
     const proto = Object.getPrototypeOf(val);
     if (proto === Object.prototype) {
-      seen.add(val);
-      let cloned = false;
       const res: Record<string, unknown> = {};
+      memo.set(val, res);
       for (const k of Object.keys(val)) {
-        const orig = (val as Record<string, unknown>)[k];
-        const unwrappedProp = unwrap(orig, seen);
-        res[k] = unwrappedProp;
-        if (unwrappedProp !== orig) {
-          cloned = true;
-        }
+        res[k] = unwrap((val as Record<string, unknown>)[k], memo);
       }
-      return cloned ? res : val;
+      return res;
     }
 
     return val;
   };
+
+  const isCreatedTarget = (obj: object): boolean =>
+    state.createdResources.some((resource) => resource.target === obj);
+
+  const isNodeLike = (value: unknown): value is { id: string; type: string } =>
+    Boolean(
+      value &&
+      typeof value === "object" &&
+      typeof (value as { id?: unknown }).id === "string" &&
+      typeof (value as { type?: unknown }).type === "string",
+    );
+
+  const wrapFunction = (
+    value: (...args: unknown[]) => unknown,
+    propName: string,
+    owner: object,
+  ): ((...args: unknown[]) => unknown) =>
+    (...args: unknown[]) => {
+      if (state.aborted) {
+        throw new Error("Plugin script aborted after timeout");
+      }
+      const argMemo = new WeakMap<object, unknown>();
+      const unwrappedArgs = args.map((arg) => unwrap(arg, argMemo));
+      if (MUTATING_METHOD_RE.test(propName)) {
+        state.mutated = true;
+        const reparentsExistingNode =
+          REPARENT_METHODS.has(propName) &&
+          unwrappedArgs.some((arg) => isNodeLike(arg) && !isCreatedTarget(arg));
+        if (
+          (!CREATION_METHODS.has(propName) && !isCreatedTarget(owner)) ||
+          reparentsExistingNode
+        ) {
+          state.mutatedOutsideCreatedResources = true;
+        }
+      }
+      const res = value.apply(owner, unwrappedArgs);
+      if (CREATION_METHODS.has(propName) && res && typeof res === "object" && typeof (res as { remove?: unknown }).remove === "function") {
+        const kind = /Style/.test(propName) ? "style" : /VariableCollection/.test(propName) ? "collection" : /Variable/.test(propName) ? "variable" : "node";
+        if (!state.createdResources.some((r) => r.target === res)) {
+          state.createdResources.push({ kind, target: res as { remove?: () => void; removed?: boolean } });
+        }
+      }
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(res).then((resolved) => {
+          if (state.aborted) {
+            throw new Error("Plugin script aborted after timeout");
+          }
+          return wrap(resolved);
+        });
+      }
+      return wrap(res);
+    };
 
   const wrap = (obj: unknown): unknown => {
     if (obj === null || typeof obj !== "object") return obj;
     if (obj instanceof Uint8Array || obj instanceof Promise) return obj;
     if (cache.has(obj)) return cache.get(obj);
 
-    const proxy = new Proxy(obj as Record<string | symbol, unknown>, {
-      get(innerTarget, prop) {
+    const isArray = Array.isArray(obj);
+    // Proxy an empty facade for native objects. QuickJS exposes several
+    // non-configurable, non-writable properties; proxying the native object
+    // itself forces us to return those values raw and bypass mutation guards.
+    const proxyTarget: object = isArray ? obj : {};
+    const handler: ProxyHandler<object> = {
+      get(_innerTarget, prop) {
         if (state.aborted) {
           throw new Error("Plugin script aborted after timeout");
         }
-        const value = Reflect.get(innerTarget, prop, innerTarget);
-        const desc = Object.getOwnPropertyDescriptor(innerTarget, prop);
-        if (desc && !desc.configurable && !desc.writable) {
-          return value;
-        }
+        const value = Reflect.get(obj, prop, obj);
         if (typeof value === "function") {
           const propName = typeof prop === "string" ? prop : "";
-          return (...args: unknown[]) => {
-            if (state.aborted) {
-              throw new Error("Plugin script aborted after timeout");
-            }
-            if (MUTATING_METHOD_RE.test(propName)) {
-              state.mutated = true;
-            }
-            const unwrappedArgs = args.map((arg) => unwrap(arg));
-            const res = (value as (...a: unknown[]) => unknown).apply(innerTarget, unwrappedArgs);
-            if (CREATION_METHODS.has(propName) && res && typeof res === "object" && typeof (res as { remove?: unknown }).remove === "function") {
-              const kind = /Style/.test(propName) ? "style" : /VariableCollection/.test(propName) ? "collection" : /Variable/.test(propName) ? "variable" : "node";
-              if (!state.createdResources.some((r) => r.target === res)) {
-                state.createdResources.push({ kind, target: res as { remove?: () => void; removed?: boolean } });
-              }
-            }
-            if (res && typeof (res as PromiseLike<unknown>).then === "function") {
-              return Promise.resolve(res).then((resolved) => {
-                if (state.aborted) {
-                  throw new Error("Plugin script aborted after timeout");
-                }
-                return wrap(resolved);
-              });
-            }
-            return wrap(res);
-          };
+          return wrapFunction(value as (...args: unknown[]) => unknown, propName, obj);
         }
         return wrap(value);
       },
-      set(innerTarget, prop, newValue) {
+      set(_innerTarget, prop, newValue) {
         if (state.aborted) {
           throw new Error("Plugin script aborted after timeout");
         }
         state.mutated = true;
-        const unwrappedValue = unwrap(newValue);
-        return Reflect.set(innerTarget, prop, unwrappedValue, innerTarget);
+        if (!isCreatedTarget(obj)) {
+          state.mutatedOutsideCreatedResources = true;
+        }
+        return Reflect.set(obj, prop, unwrap(newValue), obj);
       },
-    });
+      has(_innerTarget, prop) {
+        return prop in obj;
+      },
+      deleteProperty(_innerTarget, prop) {
+        if (state.aborted) {
+          throw new Error("Plugin script aborted after timeout");
+        }
+        state.mutated = true;
+        if (!isCreatedTarget(obj)) {
+          state.mutatedOutsideCreatedResources = true;
+        }
+        return Reflect.deleteProperty(obj, prop);
+      },
+      getOwnPropertyDescriptor(_innerTarget, prop) {
+        if (state.aborted) {
+          throw new Error("Plugin script aborted after timeout");
+        }
+        const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
+        if (!desc) return undefined;
+        if (!("value" in desc)) {
+          return isArray ? desc : { ...desc, configurable: true };
+        }
+        const wrappedValue =
+          typeof desc.value === "function"
+            ? wrapFunction(desc.value as (...args: unknown[]) => unknown, String(prop), obj)
+            : wrap(desc.value);
+        // Array proxies retain the native array as their target, so a frozen
+        // non-configurable/non-writable slot must keep the exact raw value.
+        if (isArray && !desc.configurable && !desc.writable && wrappedValue !== desc.value) {
+          return desc;
+        }
+        return {
+          ...desc,
+          ...(isArray ? {} : { configurable: true }),
+          value: wrappedValue,
+        };
+      },
+    };
 
+    if (!isArray) {
+      handler.ownKeys = () => Reflect.ownKeys(obj);
+      handler.getPrototypeOf = () => Reflect.getPrototypeOf(obj);
+    }
+
+    const proxy = new Proxy(proxyTarget, handler);
     cache.set(obj, proxy);
     proxyToTarget.set(proxy, obj);
-    proxyToRawTarget.set(proxy, obj);
     return proxy;
   };
 
@@ -263,7 +330,13 @@ export class SerialPluginExecutor {
     const shouldCommitUndo = options.commitUndo ?? true;
 
     const logs: LogEntry[] = [];
-    const state: ExecutionState = { aborted: false, mutated: false, checkpointAttempted: false, createdResources: [] };
+    const state: ExecutionState = {
+      aborted: false,
+      mutated: false,
+      mutatedOutsideCreatedResources: false,
+      checkpointAttempted: false,
+      createdResources: [],
+    };
     const origLog = console.log;
     const origWarn = console.warn;
     const origError = console.error;
@@ -296,46 +369,7 @@ export class SerialPluginExecutor {
       console.error = (...args: unknown[]) => pushLog("error", args);
 
       const guardedFigma = createGuardedFigmaProxy(figmaApi, state);
-      const figmaEntry: unknown =
-        typeof Proxy === "function" && guardedFigma && typeof guardedFigma === "object"
-          ? new Proxy(
-              {},
-              {
-                get(_t, prop) {
-                  const val = Reflect.get(guardedFigma as object, prop);
-                  if (typeof prop === "string" && CREATION_METHODS.has(prop) && typeof val === "function") {
-                    return (...args: unknown[]) => {
-                      const created = (val as (...a: unknown[]) => unknown).apply(guardedFigma, args);
-                      const raw = unwrapProxyValue(created);
-                      if (raw && typeof raw === "object" && typeof (raw as { remove?: unknown }).remove === "function") {
-                        const kind = /Style/.test(prop)
-                          ? "style"
-                          : /VariableCollection/.test(prop)
-                            ? "collection"
-                            : /Variable/.test(prop)
-                              ? "variable"
-                              : "node";
-                        if (!state.createdResources.some((r) => r.target === raw)) {
-                          state.createdResources.push({
-                            kind,
-                            target: raw as { remove?: () => void; removed?: boolean },
-                          });
-                        }
-                      }
-                      return created;
-                    };
-                  }
-                  return val;
-                },
-                set(_t, prop, newValue) {
-                  return Reflect.set(guardedFigma as object, prop, newValue);
-                },
-                has(_t, prop) {
-                  return prop in (guardedFigma as object);
-                },
-              },
-            )
-          : guardedFigma;
+      const figmaEntry = guardedFigma;
       const resolvedHelpers =
         typeof helpersApi === "function"
           ? (helpersApi as (f: unknown) => unknown)(figmaEntry)
@@ -385,15 +419,25 @@ export class SerialPluginExecutor {
     } catch (err) {
       let rollback: { attempted: number; removed: number } | undefined;
       if (options.rollbackOnError !== false && state.createdResources.length > 0) {
-        rollback = { attempted: state.createdResources.length, removed: 0 };
+        rollback = { attempted: 0, removed: 0 };
         for (const resource of [...state.createdResources].reverse()) {
           if (resource.target.removed === true || typeof resource.target.remove !== "function") continue;
-          try { resource.target.remove(); rollback.removed++; } catch { /* best effort */ }
+          rollback.attempted++;
+          try {
+            resource.target.remove();
+            rollback.removed++;
+          } catch {
+            /* best effort */
+          }
         }
         logs.push({ level: "warn", args: [`Rollback attempted for ${rollback.attempted} created resource(s); removed ${rollback.removed}.`] });
       }
+      const mutationsRemain =
+        !rollback ||
+        state.mutatedOutsideCreatedResources ||
+        rollback.removed < rollback.attempted;
       if (
-        !rollback &&
+        mutationsRemain &&
         shouldCommitUndo &&
         state.mutated &&
         !state.checkpointAttempted &&

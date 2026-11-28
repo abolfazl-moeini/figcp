@@ -172,6 +172,65 @@ describe("TransportNode (Leader/Follower + multi-file routing)", () => {
     }
   });
 
+  it("does not leave a leader running when stopped during takeover", async () => {
+    const leader = new TransportNode({ port: 0, token: TEST_TOKEN });
+    await leader.start();
+    const port = leader.port;
+    const follower = new TransportNode({ port, token: TEST_TOKEN });
+    await follower.start();
+
+    await leader.stop();
+    const originalStart = LeaderServer.prototype.start;
+    LeaderServer.prototype.start = async function () {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return originalStart.call(this);
+    };
+    try {
+      const pendingTakeover = follower.listConnectedFiles();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await follower.stop();
+      await assert.rejects(() => pendingTakeover);
+      assert.equal(follower.role, "stopped");
+    } finally {
+      LeaderServer.prototype.start = originalStart;
+      await follower.stop();
+    }
+
+    const probe = new TransportNode({ port, token: TEST_TOKEN });
+    await probe.start();
+    assert.equal(probe.role, "leader");
+    await probe.stop();
+  });
+
+  it("does not become a follower when stopped during startup probing", async () => {
+    const leader = new TransportNode({ port: 0, token: TEST_TOKEN });
+    await leader.start();
+    const follower = new TransportNode({ port: leader.port, token: TEST_TOKEN });
+    let releasePing!: () => void;
+    const pingGate = new Promise<void>((resolve) => { releasePing = resolve; });
+    let markPingStarted!: () => void;
+    const pingStarted = new Promise<void>((resolve) => { markPingStarted = resolve; });
+    const originalPing = FollowerClient.prototype.ping;
+    FollowerClient.prototype.ping = async function () {
+      markPingStarted();
+      await pingGate;
+      return true;
+    };
+    try {
+      const starting = follower.start();
+      await pingStarted;
+      await follower.stop();
+      releasePing();
+      await starting;
+      assert.equal(follower.role, "stopped");
+    } finally {
+      releasePing();
+      FollowerClient.prototype.ping = originalPing;
+      await follower.stop();
+      await leader.stop();
+    }
+  });
+
   it("validates HTTP /rpc bodies, rejects non-figcp /ping, rejects schema-invalid plugin responses, and cleans up replaced sockets", async () => {
     const node = new TransportNode({ port: 0, token: TEST_TOKEN });
     await node.start();

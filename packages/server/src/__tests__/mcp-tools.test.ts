@@ -36,6 +36,7 @@ describe("MCP 7-tool server", () => {
   });
 
   it("exposes all tools (including import_web_to_figma) and returns native MCP image content + lintIssues", async () => {
+    let contextMaxNodes: unknown;
     const transportNode = new TransportNode({ port: 0, token: TEST_TOKEN });
     await transportNode.start();
 
@@ -89,11 +90,12 @@ describe("MCP 7-tool server", () => {
         if (req.method === "figma_status") {
           return {
             ok: true,
-            result: { fileKey: "ds-file", changeSeq: 0, manualChanges: [], selection:[{id:"100:1",name:"Search Box",type:"FRAME",width:340,height:44}],selectionCount:1 },
+            result: { fileKey: "ds-file", fileName: "Main DS", pageName: "Components", changeSeq: 0, manualChanges: [], selection:[{id:"100:1",name:"Search Box",type:"FRAME",width:340,height:44}],selectionCount:1 },
             logs: [],
           };
         }
         if (req.method === "get_design_context") {
+          contextMaxNodes = req.params.maxNodes;
           return {
             ok: true,
             result: {
@@ -104,8 +106,11 @@ describe("MCP 7-tool server", () => {
                 rect: { x: 0, y: 0, width: 340, height: 44 },
                 layoutMode: "HORIZONTAL",
                 component: { id: "comp-1", name: "SearchBox" },
+                truncatedChildrenCount: 3,
               },
               screenshotBase64: "iVBORw==",
+              truncated: true,
+              truncatedNodeCount: 3,
             },
             logs: [],
           };
@@ -168,11 +173,14 @@ describe("MCP 7-tool server", () => {
         );
         const ctxRes = await client.callTool({
           name: "get_design_context",
-          arguments: { nodeId: "100:1", workspaceDir: tmpWorkspace, exportUiLevelDir: exportDir },
+          arguments: { nodeId: "100:1", workspaceDir: tmpWorkspace, exportUiLevelDir: exportDir, maxNodes: 123 },
         });
         assert.equal(ctxRes.isError ?? false, false);
+        assert.equal(contextMaxNodes, 123);
         const ctxText = (ctxRes.content as Array<{ text: string }>)[0]!.text;
         assert.ok(ctxText.includes("SearchBox"));
+        assert.ok(ctxText.includes('"truncated": true'));
+        assert.ok(ctxText.includes('"truncatedNodeCount": 3'));
         assert.ok(existsSync(join(exportDir, "spec.json")));
         assert.ok(existsSync(join(exportDir, "reference.png")));
         assert.ok(existsSync(join(exportDir, "selector-map.json")));
@@ -280,6 +288,45 @@ describe("MCP 7-tool server", () => {
       assert.equal(res.isError, true);
       const text = (res.content as Array<{ text: string }>)[0]!.text;
       assert.match(text, /ValidationError/);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+      await plugin.disconnect();
+      await transportNode.stop();
+    }
+  });
+
+  it("returns ValidationError when plugin returns malformed status or undo payloads", async () => {
+    const transportNode = new TransportNode({ port: 0, token: TEST_TOKEN });
+    await transportNode.start();
+
+    const plugin = new FakeFigmaPlugin({
+      port: transportNode.port,
+      token: TEST_TOKEN,
+      fileKey: "bad-payload",
+      fileName: "Bad Payload",
+      onCommand: () => ({
+        ok: true,
+        result: { unexpected: true },
+        logs: [],
+      }),
+    });
+
+    const mcpServer = createFigcpMcpServer(transportNode);
+    const client = new Client({ name: "test-client-err", version: "0.1.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    try {
+      await plugin.connect();
+      await mcpServer.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      for (const name of ["figma_status", "figma_undo"]) {
+        const res = await client.callTool({ name, arguments: {} });
+        assert.equal(res.isError, true);
+        const text = (res.content as Array<{ text: string }>)[0]!.text;
+        assert.match(text, /ValidationError/);
+      }
     } finally {
       await client.close();
       await mcpServer.close();

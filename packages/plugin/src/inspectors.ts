@@ -40,6 +40,15 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return out;
 }
 
+function encodePngWithLimit(bytes: Uint8Array): string {
+  if (bytes.length > MAX_PNG_BYTES) {
+    throw new Error(
+      `Exported PNG (${bytes.length} bytes) exceeds max safe payload (${MAX_PNG_BYTES} bytes). Use a smaller screenshotScale or inspect a child nodeId.`,
+    );
+  }
+  return uint8ToBase64(bytes);
+}
+
 function uint8ArrayToUtf8(bytes: Uint8Array): string {
   if (typeof TextDecoder !== "undefined") {
     return new TextDecoder("utf-8").decode(bytes);
@@ -406,12 +415,7 @@ export async function handleInspectNodeBounds(
       format: "PNG",
       constraint: { type: "SCALE", value: effectiveScale },
     });
-    if (pngBytes.length > MAX_PNG_BYTES) {
-      throw new Error(
-        `Exported PNG (${pngBytes.length} bytes) exceeds max safe payload (${MAX_PNG_BYTES} bytes). Use a smaller screenshotScale or inspect a child nodeId.`,
-      );
-    }
-    screenshotBase64 = uint8ToBase64(pngBytes);
+    screenshotBase64 = encodePngWithLimit(pngBytes);
   }
 
   return {
@@ -466,6 +470,13 @@ export interface DesignContextExtractedNode {
     properties?: Record<string, unknown>;
   };
   children?: DesignContextExtractedNode[];
+  truncatedChildrenCount?: number;
+}
+
+interface DesignContextBudget {
+  seen: number;
+  max: number;
+  truncated: number;
 }
 
 function formatLineHeightOrSpacing(val: unknown): string | number | undefined {
@@ -484,7 +495,9 @@ export async function extractDesignContextNode(
   maxDepth = 6,
   parentBox?: { x: number; y: number },
   varNameById?: Map<string, string>,
+  budget: DesignContextBudget = { seen: 0, max: 2000, truncated: 0 },
 ): Promise<DesignContextExtractedNode> {
+  budget.seen++;
   const box =
     "absoluteBoundingBox" in node && node.absoluteBoundingBox
       ? {
@@ -661,8 +674,14 @@ export async function extractDesignContextNode(
   if ("children" in node && Array.isArray(node.children) && depth < maxDepth) {
     const visibleChildren = (node.children as SceneNode[]).filter((c) => c.visible !== false);
     const childNodes: DesignContextExtractedNode[] = [];
-    for (const c of visibleChildren) {
-      childNodes.push(await extractDesignContextNode(c, depth + 1, maxDepth, box, varNameById));
+    for (let i = 0; i < visibleChildren.length; i++) {
+      if (budget.seen >= budget.max) {
+        const remaining = visibleChildren.length - i;
+        budget.truncated += remaining;
+        res.truncatedChildrenCount = (res.truncatedChildrenCount ?? 0) + remaining;
+        break;
+      }
+      childNodes.push(await extractDesignContextNode(visibleChildren[i]!, depth + 1, maxDepth, box, varNameById, budget));
     }
     res.children = childNodes;
   }
@@ -675,10 +694,16 @@ export async function handleGetDesignContext(
   params: {
     nodeId?: string;
     maxDepth?: number;
+    maxNodes?: number;
     includeScreenshot?: boolean;
     screenshotScale?: number;
   } = {},
-): Promise<{ root: DesignContextExtractedNode; screenshotBase64?: string }> {
+): Promise<{
+  root: DesignContextExtractedNode;
+  screenshotBase64?: string;
+  truncated?: boolean;
+  truncatedNodeCount?: number;
+}> {
   let target: SceneNode | null = null;
   if (params.nodeId) {
     const normalized = normalizeNodeId(params.nodeId);
@@ -702,7 +727,19 @@ export async function handleGetDesignContext(
     }
   }
 
-  const root = await extractDesignContextNode(target, 0, params.maxDepth ?? 6, undefined, varNameById);
+  const budget: DesignContextBudget = {
+    seen: 0,
+    max: Math.max(1, Math.min(5000, params.maxNodes ?? 2000)),
+    truncated: 0,
+  };
+  const root = await extractDesignContextNode(
+    target,
+    0,
+    params.maxDepth ?? 6,
+    undefined,
+    varNameById,
+    budget,
+  );
 
   let screenshotBase64: string | undefined;
   if (params.includeScreenshot) {
@@ -711,10 +748,14 @@ export async function handleGetDesignContext(
       format: "PNG",
       constraint: { type: "SCALE", value: scale },
     });
-    screenshotBase64 = uint8ToBase64(pngBytes);
+    screenshotBase64 = encodePngWithLimit(pngBytes);
   }
 
-  return { root, ...(screenshotBase64 ? { screenshotBase64 } : {}) };
+  return {
+    root,
+    ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(budget.truncated > 0 ? { truncated: true, truncatedNodeCount: budget.truncated } : {}),
+  };
 }
 
 export async function handleExportNodeAssets(
@@ -745,7 +786,7 @@ export async function handleExportNodeAssets(
     return {
       ok: true,
       format: "PNG",
-      content: uint8ToBase64(pngBytes),
+      content: encodePngWithLimit(pngBytes),
       nodeId: target.id,
       nodeName: target.name,
     };

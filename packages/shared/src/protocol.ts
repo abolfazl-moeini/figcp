@@ -174,6 +174,39 @@ export const InspectNodeBoundsResultSchema = z.object({
   screenshotBase64: z.string().optional(),
 });
 
+export const FigmaStatusResultSchema = z.object({
+  fileKey: z.string().min(1),
+  fileName: z.string(),
+  pageName: z.string(),
+  changeSeq: z.number().int().nonnegative(),
+  manualChanges: z.array(
+    z.object({
+      seq: z.number().int().nonnegative(),
+      id: z.string(),
+      name: z.string().optional(),
+      type: z.string(),
+      changeType: z.string(),
+      timestamp: z.number(),
+    }),
+  ),
+  selection: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      type: z.string(),
+      width: z.number().optional(),
+      height: z.number().optional(),
+    }),
+  ),
+  selectionCount: z.number().int().nonnegative(),
+}).passthrough();
+
+export const FigmaUndoResultSchema = z.object({
+  ok: z.literal(true),
+  action: z.enum(["undo", "snapshot"]),
+  title: z.string().optional(),
+}).passthrough();
+
 export interface ConnectedFileInfo {
   fileKey: string;
   fileName: string;
@@ -369,12 +402,15 @@ export const DesignContextNodeSchema: z.ZodType<Record<string, unknown>> = z.laz
       })
       .optional(),
     children: z.array(DesignContextNodeSchema).optional(),
+    truncatedChildrenCount: z.number().int().nonnegative().optional(),
   }).passthrough(),
 );
 
 export const GetDesignContextResultSchema = z.object({
   root: DesignContextNodeSchema,
   screenshotBase64: z.string().optional(),
+  truncated: z.boolean().optional(),
+  truncatedNodeCount: z.number().int().nonnegative().optional(),
 });
 
 export { normalizeNodeId } from "./utils.ts";

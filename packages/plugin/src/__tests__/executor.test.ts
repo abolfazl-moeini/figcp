@@ -358,4 +358,161 @@ describe("SerialPluginExecutor", () => {
     assert.deepEqual(removed, ["text", "frame"]);
     if (!res.ok) assert.deepEqual((res.error as any).rolledBack, { attempted: 2, removed: 2 });
   });
+
+  it("guards raw nodes returned by non-configurable native creation methods", async () => {
+    let commits = 0;
+    const mockFigma: Record<string, unknown> = {
+      commitUndo: () => { commits++; },
+    };
+    Object.defineProperty(mockFigma, "createFrame", {
+      value: () => ({ id: "1:1", type: "FRAME", name: "before" }),
+      writable: false,
+      configurable: false,
+    });
+    const res = await new SerialPluginExecutor().execute(
+      `const frame = figma.createFrame(); frame.name = "after"; return frame.name;`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.equal(res.result, "after");
+    assert.equal(commits, 1);
+  });
+
+  it("guards and rolls back nested non-configurable native creation methods", async () => {
+    const removed: string[] = [];
+    const variables: Record<string, unknown> = {};
+    Object.defineProperty(variables, "createVariable", {
+      value: () => ({ id: "Variable/1:1", name: "before", remove: () => removed.push("variable") }),
+      writable: false,
+      configurable: false,
+    });
+    const mockFigma: Record<string, unknown> = { variables };
+    Object.defineProperty(mockFigma, "variables", {
+      value: variables,
+      writable: false,
+      configurable: false,
+    });
+    const executor = new SerialPluginExecutor();
+    const res = await executor.execute(
+      `figma.variables.createVariable(); throw new Error("nested rollback");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["variable"]);
+    if (!res.ok) assert.deepEqual((res.error as any).rolledBack, { attempted: 1, removed: 1 });
+  });
+
+  it("checkpoints existing mutations that remain after created resources are rolled back", async () => {
+    const removed: string[] = [];
+    let commits = 0;
+    const existing = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => existing,
+      createFrame: () => ({ remove: () => removed.push("created") }),
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1"); node.name = "after"; figma.createFrame(); throw new Error("partial");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.equal(existing.name, "after");
+    assert.deepEqual(removed, ["created"]);
+    assert.equal(commits, 1);
+  });
+
+  it("checkpoints existing nodes reparented into created containers", async () => {
+    const removed: string[] = [];
+    let commits = 0;
+    const existing = { id: "1:1", type: "FRAME", name: "existing" };
+    const created = { appendChild: () => {}, remove: () => removed.push("created") };
+    const mockFigma = {
+      getNodeById: () => existing,
+      createFrame: () => created,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const frame = figma.createFrame();
+       frame.appendChild(node);
+       throw new Error("reparent rollback");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["created"]);
+    assert.equal(commits, 1);
+  });
+
+  it("unwraps repeated shared references throughout native arguments", async () => {
+    const rawNode = { id: "1:1", type: "FRAME", name: "shared" };
+    let received: any;
+    const mockFigma = {
+      getNodeById: () => rawNode,
+      consume: (value: unknown) => { received = value; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const shared = { node: figma.getNodeById("1:1") };
+       figma.consume({ first: shared, second: shared });`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    assert.equal(received.first, received.second);
+    assert.equal(received.first.node, rawNode);
+    assert.equal(received.second.node, rawNode);
+  });
+
+  it("guards native objects and creation methods exposed through property descriptors", async () => {
+    const removed: string[] = [];
+    let commits = 0;
+    const page = { selection: [] as unknown[] };
+    const mockFigma: Record<string, unknown> = {
+      commitUndo: () => { commits++; },
+    };
+    Object.defineProperty(mockFigma, "currentPage", {
+      value: page,
+      writable: false,
+      configurable: false,
+    });
+    Object.defineProperty(mockFigma, "createFrame", {
+      value: () => ({ remove: () => removed.push("created") }),
+      writable: false,
+      configurable: false,
+    });
+    const res = await new SerialPluginExecutor().execute(
+      `const page = Object.getOwnPropertyDescriptor(figma, "currentPage").value;
+       page.selection = [{ id: "1:1" }];
+       Object.getOwnPropertyDescriptor(figma, "createFrame").value();
+       throw new Error("descriptor rollback");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["created"]);
+    assert.equal(commits, 1);
+  });
+
+  it("guards array elements exposed through property descriptors", async () => {
+    let commits = 0;
+    const child = { id: "1:2", type: "TEXT", name: "before" };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const descriptor = Object.getOwnPropertyDescriptor(node.children, 0);
+       descriptor.value.name = "after";`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    assert.equal(child.name, "after");
+    assert.equal(commits, 1);
+  });
 });

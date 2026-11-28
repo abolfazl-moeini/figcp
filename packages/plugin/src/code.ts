@@ -1,6 +1,7 @@
 import { type RpcRequest, type RpcResponse } from "@figcp/shared";
 import { SerialPluginExecutor } from "./executor.ts";
 import { createPluginHelpers } from "./helpers.ts";
+import { ManualChangeTracker } from "./manual-change-tracker.ts";
 import {
   handleExportNodeAssets,
   handleFigmaUndo,
@@ -26,14 +27,13 @@ interface RecordedChange {
   timestamp: number;
 }
 
-let isAgentCommandRunning = false;
-let suppressChangesUntil = 0;
+const agentChanges = new ManualChangeTracker();
 let changeSeq = 0;
 const changeBuffer: RecordedChange[] = [];
 const MAX_CHANGES = 100;
 
 function recordNodeChanges(changes: ReadonlyArray<{ id: string; type: string; node?: unknown }>): void {
-  if (isAgentCommandRunning || Date.now() < suppressChangesUntil) return;
+  if (!agentChanges.shouldRecord()) return;
   for (const change of changes) {
     changeSeq++;
     const node = change.node as { name?: unknown; type?: unknown } | undefined;
@@ -190,7 +190,7 @@ figma.ui.onmessage = async (msg: unknown) => {
       return;
     }
 
-    isAgentCommandRunning = true;
+    agentChanges.begin();
     try {
       if (req.method === "run_figma_js") {
         const code = typeof params.code === "string" ? params.code : "";
@@ -306,8 +306,7 @@ figma.ui.onmessage = async (msg: unknown) => {
         return;
       }
     } finally {
-      isAgentCommandRunning = false;
-      suppressChangesUntil = Date.now() + 1500;
+      agentChanges.end();
     }
 
     throw new Error(`Unsupported RPC method: ${String(req.method)}`);

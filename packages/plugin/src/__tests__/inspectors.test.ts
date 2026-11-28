@@ -122,6 +122,30 @@ describe("plugin inspectors", () => {
     assert.equal(out.node.truncatedChildrenCount,6);
   });
 
+  it("caps design context traversal with maxNodes and reports truncation", async () => {
+    const root: any = {
+      id: "root",
+      name: "root",
+      type: "FRAME",
+      visible: true,
+      children: Array.from({ length: 5 }, (_, i) => ({
+        id: `child-${i}`,
+        name: `child-${i}`,
+        type: "RECTANGLE",
+        visible: true,
+      })),
+    };
+    const api: any = {
+      getNodeByIdAsync: async () => root,
+      currentPage: { selection: [] },
+    };
+    const out = await handleGetDesignContext(api, { nodeId: "root", maxNodes: 3 } as any);
+    assert.equal(out.root.children?.length, 2);
+    assert.equal(out.root.truncatedChildrenCount, 3);
+    assert.equal((out as any).truncated, true);
+    assert.equal((out as any).truncatedNodeCount, 3);
+  });
+
   it("supports undo and version snapshot actions", async () => {
     let undone = false;
     let savedTitle = "";
@@ -200,5 +224,18 @@ describe("plugin inspectors", () => {
     assert.equal(pngAsset.ok, true);
     assert.equal(pngAsset.format, "PNG");
     assert.equal(pngAsset.content, "iVBORw==");
+
+    mockNode.exportAsync = async (opts: { format: string }) =>
+      opts.format === "PNG"
+        ? new Uint8Array(10 * 1024 * 1024 + 1)
+        : new TextEncoder().encode("<svg></svg>");
+    await assert.rejects(
+      () => handleGetDesignContext(mockFigma, { nodeId: "200:1", includeScreenshot: true }),
+      /exceeds max safe payload/,
+    );
+    await assert.rejects(
+      () => handleExportNodeAssets(mockFigma, { nodeId: "200:1", format: "PNG" }),
+      /exceeds max safe payload/,
+    );
   });
 });

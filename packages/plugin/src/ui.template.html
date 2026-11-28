@@ -75,6 +75,8 @@
     <script>
       const PORT = "__FIGCP_PORT__".startsWith("__") ? "1994" : "__FIGCP_PORT__";
       const TOKEN = "__FIGCP_TOKEN__";
+      // Leave headroom below the server's 16 MiB WebSocket maxPayload.
+      const MAX_OUTBOUND_PAYLOAD_BYTES = 15 * 1024 * 1024;
       const hasToken = TOKEN && !TOKEN.startsWith("__");
       const dotEl = document.getElementById("dot");
       const statusEl = document.getElementById("status");
@@ -207,7 +209,22 @@
         }
 
         if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-          activeWs.send(JSON.stringify(msg));
+          const serialized = JSON.stringify(msg);
+          const byteLength = new Blob([serialized]).size;
+          if (msg.type === "rpc_response" && byteLength > MAX_OUTBOUND_PAYLOAD_BYTES) {
+            activeWs.send(JSON.stringify({
+              type: "rpc_response",
+              id: msg.id,
+              ok: false,
+              error: {
+                name: "PayloadTooLargeError",
+                message: `Plugin response (${byteLength} bytes) exceeds the ${MAX_OUTBOUND_PAYLOAD_BYTES}-byte transport limit. The operation may have completed in Figma; inspect the document before retrying.`,
+              },
+              logs: [],
+            }));
+            return;
+          }
+          activeWs.send(serialized);
         }
       };
 

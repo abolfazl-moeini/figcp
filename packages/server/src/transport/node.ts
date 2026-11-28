@@ -17,6 +17,7 @@ export class TransportNode {
   private readonly token: string;
   private readonly takeoverReconnectWaitMs: number;
   private takeoverPromise: Promise<LeaderServer | null> | null = null;
+  private stopped = false;
 
   constructor(options: TransportNodeOptions) {
     this.activePort = options.port ?? Number(process.env.FIGCP_PORT ?? 1994);
@@ -36,6 +37,7 @@ export class TransportNode {
   }
 
   async start(): Promise<void> {
+    this.stopped = false;
     const candidate = new LeaderServer({
       port: this.activePort,
       host: this.host,
@@ -44,6 +46,10 @@ export class TransportNode {
 
     try {
       await candidate.start();
+      if (this.stopped) {
+        await candidate.stop();
+        return;
+      }
       this.leader = candidate;
       this.follower = null;
       this.activePort = candidate.port;
@@ -58,6 +64,7 @@ export class TransportNode {
         token: this.token,
       });
       const alive = await follower.ping();
+      if (this.stopped) return;
       if (!alive) {
         throw new Error(`Port ${this.activePort} is occupied by another non-figcp process.`);
       }
@@ -121,6 +128,15 @@ export class TransportNode {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    const takeover = this.takeoverPromise;
+    if (takeover) {
+      try {
+        await takeover;
+      } catch {
+        // The command awaiting takeover receives the original error.
+      }
+    }
     if (this.leader) {
       await this.leader.stop();
       this.leader = null;
@@ -129,6 +145,7 @@ export class TransportNode {
   }
 
   private async attemptTakeover(): Promise<LeaderServer | null> {
+    if (this.stopped) return null;
     if (this.leader) return this.leader;
     if (this.takeoverPromise) return this.takeoverPromise;
     const candidate = new LeaderServer({
@@ -139,6 +156,10 @@ export class TransportNode {
     const promotion = (async () => {
       try {
         await candidate.start();
+        if (this.stopped) {
+          await candidate.stop();
+          return null;
+        }
         this.leader = candidate;
         this.follower = null;
         return candidate;

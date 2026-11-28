@@ -83,6 +83,7 @@ export interface DesignContextNode {
     selector?: string;
   };
   children?: DesignContextNode[];
+  truncatedChildrenCount?: number;
 }
 
 function mapFontWeightToNumber(weight?: string): number | undefined {
