@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const MIN_COMPATIBLE_PLUGIN_VERSION = "0.3.0";
+export const MIN_COMPATIBLE_PLUGIN_VERSION = "0.4.0";
 
 export const RpcMethodSchema = z.enum([
   "ping",

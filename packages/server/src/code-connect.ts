@@ -5,6 +5,7 @@ export interface CodeConnectMapping {
   file: string;
   export?: string;
   description?: string;
+  selector?: string;
 }
 
 export type CodeConnectMap = Record<string, CodeConnectMapping>;
@@ -27,7 +28,13 @@ export function loadCodeConnectMap(startDir: string = process.cwd()): CodeConnec
             if (typeof entry.file !== "string" || !entry.file.trim()) continue;
             if (entry.export !== undefined && typeof entry.export !== "string") continue;
             if (entry.description !== undefined && typeof entry.description !== "string") continue;
-            validated[name] = { file: entry.file, ...(entry.export ? { export: entry.export } : {}), ...(entry.description ? { description: entry.description } : {}) };
+            if (entry.selector !== undefined && typeof entry.selector !== "string") continue;
+            validated[name] = {
+              file: entry.file,
+              ...(entry.export ? { export: entry.export } : {}),
+              ...(entry.description ? { description: entry.description } : {}),
+              ...(entry.selector ? { selector: entry.selector } : {}),
+            };
           }
           return validated;
         }

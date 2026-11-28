@@ -17,7 +17,7 @@ describe("Code Connect & ui-level Addon", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "figcp-cc-"));
     try {
       const mapData = {
-        "Button/Primary": { file: "src/components/Button.tsx", export: "Button" },
+        "Button/Primary": { file: "src/components/Button.tsx", export: "Button", selector: ".btn-primary" },
         "SearchBox": { file: "src/components/SearchBox.tsx", export: "SearchBox" },
       };
       writeFileSync(join(tempDir, "figcp.map.json"), JSON.stringify(mapData), "utf8");
@@ -28,6 +28,7 @@ describe("Code Connect & ui-level Addon", () => {
       // Exact match
       const m1 = matchCodeConnect(loaded, "Button/Primary");
       assert.equal(m1?.file, "src/components/Button.tsx");
+      assert.equal(m1?.selector, ".btn-primary");
 
       // Suffix match (e.g. nested in Figma as "Elements/Button/Primary")
       const m2 = matchCodeConnect(loaded, "Elements/Button/Primary");

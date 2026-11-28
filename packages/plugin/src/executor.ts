@@ -104,6 +104,15 @@ const CREATION_METHODS = new Set([
   "createFrame", "createText", "createRectangle", "createEllipse", "createComponent", "createVector", "createLine", "createPolygon", "createStar", "createSection", "createBooleanOperation", "createPage", "createNodeFromSvg", "createInstance", "clone", "createPaintStyle", "createTextStyle", "createEffectStyle", "createVariable", "createVariableCollection",
 ]);
 
+const proxyToRawTarget = new WeakMap<object, unknown>();
+function unwrapProxyValue(val: unknown): unknown {
+  let cur = val;
+  while (typeof cur === "object" && cur !== null && proxyToRawTarget.has(cur)) {
+    cur = proxyToRawTarget.get(cur);
+  }
+  return cur;
+}
+
 const MUTATING_METHOD_RE =
   /^(create|append|insert|remove|resize|set|add|combine|group|ungroup|delete|rename|boolean|flatten|detach|swap|commit|trigger|clone|importComponentByKeyAsync)/i;
 
@@ -183,7 +192,9 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
             const res = (value as (...a: unknown[]) => unknown).apply(innerTarget, unwrappedArgs);
             if (CREATION_METHODS.has(propName) && res && typeof res === "object" && typeof (res as { remove?: unknown }).remove === "function") {
               const kind = /Style/.test(propName) ? "style" : /VariableCollection/.test(propName) ? "collection" : /Variable/.test(propName) ? "variable" : "node";
-              state.createdResources.push({ kind, target: res as { remove?: () => void; removed?: boolean } });
+              if (!state.createdResources.some((r) => r.target === res)) {
+                state.createdResources.push({ kind, target: res as { remove?: () => void; removed?: boolean } });
+              }
             }
             if (res && typeof (res as PromiseLike<unknown>).then === "function") {
               return Promise.resolve(res).then((resolved) => {
@@ -210,6 +221,7 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
 
     cache.set(obj, proxy);
     proxyToTarget.set(proxy, obj);
+    proxyToRawTarget.set(proxy, obj);
     return proxy;
   };
 
@@ -284,9 +296,49 @@ export class SerialPluginExecutor {
       console.error = (...args: unknown[]) => pushLog("error", args);
 
       const guardedFigma = createGuardedFigmaProxy(figmaApi, state);
+      const figmaEntry: unknown =
+        typeof Proxy === "function" && guardedFigma && typeof guardedFigma === "object"
+          ? new Proxy(
+              {},
+              {
+                get(_t, prop) {
+                  const val = Reflect.get(guardedFigma as object, prop);
+                  if (typeof prop === "string" && CREATION_METHODS.has(prop) && typeof val === "function") {
+                    return (...args: unknown[]) => {
+                      const created = (val as (...a: unknown[]) => unknown).apply(guardedFigma, args);
+                      const raw = unwrapProxyValue(created);
+                      if (raw && typeof raw === "object" && typeof (raw as { remove?: unknown }).remove === "function") {
+                        const kind = /Style/.test(prop)
+                          ? "style"
+                          : /VariableCollection/.test(prop)
+                            ? "collection"
+                            : /Variable/.test(prop)
+                              ? "variable"
+                              : "node";
+                        if (!state.createdResources.some((r) => r.target === raw)) {
+                          state.createdResources.push({
+                            kind,
+                            target: raw as { remove?: () => void; removed?: boolean },
+                          });
+                        }
+                      }
+                      return created;
+                    };
+                  }
+                  return val;
+                },
+                set(_t, prop, newValue) {
+                  return Reflect.set(guardedFigma as object, prop, newValue);
+                },
+                has(_t, prop) {
+                  return prop in (guardedFigma as object);
+                },
+              },
+            )
+          : guardedFigma;
       const resolvedHelpers =
         typeof helpersApi === "function"
-          ? (helpersApi as (f: unknown) => unknown)(guardedFigma)
+          ? (helpersApi as (f: unknown) => unknown)(figmaEntry)
           : helpersApi;
 
       // Use indirect eval so it works inside Figma's QuickJS sandbox where
@@ -296,7 +348,7 @@ export class SerialPluginExecutor {
       ) as (f: unknown, h: unknown, c: unknown, s: unknown, p: unknown) => Promise<unknown>;
 
       const execPromise = Promise.resolve().then(() =>
-        compiledFn(guardedFigma, resolvedHelpers, scopedConsole, signal, resolvedHelpers),
+        compiledFn(figmaEntry, resolvedHelpers, scopedConsole, signal, resolvedHelpers),
       );
 
       let rawResult: unknown;

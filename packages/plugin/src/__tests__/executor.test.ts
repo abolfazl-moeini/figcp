@@ -333,4 +333,29 @@ describe("SerialPluginExecutor", () => {
     const alias = await executor.execute(`return figcp.hexToRgb("#fff");`, {}, helpers);
     assert.equal(alias.ok && alias.result, "#fff");
   });
+
+  it("rolls back non-configurable native creation methods (QuickJS parity)", async () => {
+    const removed: string[] = [];
+    const mockFigma: Record<string, unknown> = {
+      commitUndo: () => assert.fail("rollback should not checkpoint"),
+    };
+    Object.defineProperty(mockFigma, "createFrame", {
+      value: () => ({ remove: () => removed.push("frame") }),
+      writable: false,
+      configurable: false,
+    });
+    Object.defineProperty(mockFigma, "createText", {
+      value: () => ({ remove: () => removed.push("text") }),
+      writable: false,
+      configurable: false,
+    });
+    const res = await new SerialPluginExecutor().execute(
+      `figma.createFrame(); figma.createText(); throw new Error("quickjs-rb");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["text", "frame"]);
+    if (!res.ok) assert.deepEqual((res.error as any).rolledBack, { attempted: 2, removed: 2 });
+  });
 });

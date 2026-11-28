@@ -9,6 +9,7 @@ import {
   toCompactDesignSystem,
   toDtcgTokens,
   toUiLevelNormalizedSpec,
+  extractSelectorMapFromTree,
   type DesignContextNode,
   type RpcMethod,
   type RpcResponse,
@@ -161,7 +162,7 @@ function compareSemver(a: string, b: string): number {
 export function createFigcpMcpServer(transport: TransportNode): McpServer {
   const server = new McpServer({
     name: "figcp",
-    version: "0.3.0",
+    version: "0.4.0",
   });
 
   server.tool(
@@ -557,6 +558,7 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
       // 2. Export offline ui-level spec if requested
       let uiLevelExportPath: string | undefined;
       let uiLevelImagePath: string | undefined;
+      let uiLevelSelectorMapPath: string | undefined;
       if (exportUiLevelDir) {
         if (!rawResult.screenshotBase64) {
           return {
@@ -580,21 +582,32 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         mkdirSync(destDir, { recursive: true });
         const refImgPath = join(destDir, "reference.png");
         const specPath = join(destDir, "spec.json");
+        const selectorMapPath = join(destDir, "selector-map.json");
         const spec = toUiLevelNormalizedSpec(rootNode, undefined, undefined, {
           deviceScaleFactor: effectiveScale,
           imagePath: "reference.png",
         });
+        const extractedMap = extractSelectorMapFromTree(rootNode);
+        const hasSelectorMap = Object.keys(extractedMap).length > 0;
 
         const suffix = `${process.pid}.${randomBytes(4).toString("hex")}`;
         const tmpImgPath = join(destDir, `.reference.png.tmp.${suffix}`);
         const tmpSpecPath = join(destDir, `.spec.json.tmp.${suffix}`);
+        const tmpMapPath = join(destDir, `.selector-map.json.tmp.${suffix}`);
         writeFileSync(tmpImgPath, Buffer.from(rawResult.screenshotBase64, "base64"), { flag: "wx" });
         try {
           writeFileSync(tmpSpecPath, `${JSON.stringify(spec, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+          if (hasSelectorMap) {
+            writeFileSync(tmpMapPath, `${JSON.stringify(extractedMap, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+          }
           renameSync(tmpImgPath, refImgPath);
           renameSync(tmpSpecPath, specPath);
+          if (hasSelectorMap) {
+            renameSync(tmpMapPath, selectorMapPath);
+            uiLevelSelectorMapPath = selectorMapPath;
+          }
         } catch (err) {
-          for (const tmp of [tmpImgPath, tmpSpecPath]) {
+          for (const tmp of [tmpImgPath, tmpSpecPath, tmpMapPath]) {
             try {
               unlinkSync(tmp);
             } catch {
@@ -618,6 +631,7 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
           ? {
               exportedSpecPath: uiLevelExportPath,
               exportedImagePath: uiLevelImagePath,
+              ...(uiLevelSelectorMapPath ? { exportedSelectorMapPath: uiLevelSelectorMapPath } : {}),
               suggestedArgs: [
                 "ui-level",
                 "check",
@@ -629,8 +643,9 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
                 uiLevelExportPath,
                 "--ref-image",
                 uiLevelImagePath,
+                ...(uiLevelSelectorMapPath ? ["--selector-map", uiLevelSelectorMapPath] : []),
               ],
-              suggestedCommand: `npx ui-level check --target <url> --adapter figma --ref-spec ${JSON.stringify(uiLevelExportPath)} --ref-image ${JSON.stringify(uiLevelImagePath)}`,
+              suggestedCommand: `npx ui-level check --target <url> --adapter figma --ref-spec ${JSON.stringify(uiLevelExportPath)} --ref-image ${JSON.stringify(uiLevelImagePath)}${uiLevelSelectorMapPath ? ` --selector-map ${JSON.stringify(uiLevelSelectorMapPath)}` : ""}`,
             }
           : {}),
       };

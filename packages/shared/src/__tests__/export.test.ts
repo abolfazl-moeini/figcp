@@ -4,7 +4,13 @@ import { toDtcgTokens } from "../dtcg-export.ts";
 import { toCompactDesignSystem } from "../compact-export.ts";
 import type { DesignSystemSnapshot } from "../protocol.ts";
 import { DesignContextNodeSchema } from "../protocol.ts";
-import { toUiLevelNormalizedSpec, type DesignContextNode } from "../ui-level-export.ts";
+import {
+  buildNormalizedSpecFromNodes,
+  buildSelectorMap,
+  extractSelectorMapFromTree,
+  toUiLevelNormalizedSpec,
+  type DesignContextNode,
+} from "../ui-level-export.ts";
 
 describe("DTCG & ui-level Cross-Contract Exporters", () => {
   it("prints a compact design-system map with grouped font families", () => {
@@ -177,5 +183,35 @@ describe("DTCG & ui-level Cross-Contract Exporters", () => {
     assert.equal(spec.nodes[2]?.styles.letterSpacing, -1);
     assert.equal(spec.nodes[3]?.direction, undefined);
     assert.equal(spec.nodes[3]?.styles.fontFamily, "Vazirmatn");
+  });
+
+  it("builds NormalizedSpec from raw nodes and builds/extracts selectorMaps", () => {
+    const spec = buildNormalizedSpecFromNodes([
+      { id: "1927:3770", selector: ".nik-syllabus-list", rect: { x: "bad" as any, y: 10, width: 720, height: 580 } },
+    ]);
+    assert.equal(spec.adapter, "figma");
+    assert.deepEqual(spec.nodes[0]?.rect, { x: 0, y: 10, width: 720, height: 580 });
+
+    const selMap = buildSelectorMap(
+      { Hero: { file: "index.html", selector: ".nik-hero" }, Card: { file: "index.html" } },
+      { Card: ".custom-card", Extra: ".extra" },
+    );
+    assert.deepEqual(selMap, { Hero: ".nik-hero", Card: ".custom-card", Extra: ".extra" });
+
+    // Top-level component literally named "components" must not be mistaken for a wrapper
+    const literalComponents = buildSelectorMap({
+      components: { file: "src/components.tsx", selector: ".cmp" },
+      Button: { file: "src/btn.tsx", selector: ".btn" },
+    });
+    assert.deepEqual(literalComponents, { components: ".cmp", Button: ".btn" });
+
+    const tree: DesignContextNode = {
+      id: "1:1",
+      name: "Hero",
+      type: "FRAME",
+      rect: { x: 0, y: 0, width: 100, height: 100 },
+      codeConnect: { file: "index.html", selector: ".nik-hero" },
+    };
+    assert.deepEqual(extractSelectorMapFromTree(tree), { ".nik-hero": "1:1" });
   });
 });

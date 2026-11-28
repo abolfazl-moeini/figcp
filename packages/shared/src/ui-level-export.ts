@@ -36,7 +36,7 @@ export interface UiLevelNodeSpec {
   rect: { x: number; y: number; width: number; height: number };
   styles: UiLevelStyleSpec;
   text?: string;
-  codeConnect?: { file: string; export?: string };
+  codeConnect?: { file: string; export?: string; selector?: string };
 }
 
 export interface UiLevelNormalizedSpec {
@@ -80,6 +80,7 @@ export interface DesignContextNode {
   codeConnect?: {
     file: string;
     export?: string;
+    selector?: string;
   };
   children?: DesignContextNode[];
 }
@@ -262,4 +263,125 @@ export function toUiLevelNormalizedSpec(
     nodes,
     ...(options.imagePath ? { imagePath: options.imagePath } : {}),
   };
+}
+
+export interface RawFigmaNodeInput {
+  id?: string;
+  nodeId?: string;
+  selector?: string;
+  rect?: { x?: unknown; y?: unknown; width?: unknown; height?: unknown };
+  bounds?: { x?: unknown; y?: unknown; width?: unknown; height?: unknown };
+  absoluteBoundingBox?: { x?: unknown; y?: unknown; width?: unknown; height?: unknown };
+  styles?: UiLevelStyleSpec;
+}
+
+function toFiniteNumber(val: unknown, fallback: number): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Builds a ui-level NormalizedSpec directly from raw Figma node descriptors/arrays,
+ * sanitizing non-finite coordinates safely.
+ */
+export function buildNormalizedSpecFromNodes(
+  nodeData: RawFigmaNodeInput | RawFigmaNodeInput[] | { nodes?: RawFigmaNodeInput[] },
+  options: {
+    viewport?: { width: number; height: number; deviceScaleFactor: number };
+    imagePath?: string;
+  } = {},
+): UiLevelNormalizedSpec {
+  const viewport = options.viewport ?? { width: 1440, height: 900, deviceScaleFactor: 1 };
+  let rawNodes: RawFigmaNodeInput[] = [];
+  if (Array.isArray(nodeData)) {
+    rawNodes = nodeData;
+  } else if (nodeData && typeof nodeData === "object") {
+    if ("nodes" in nodeData && Array.isArray(nodeData.nodes)) {
+      rawNodes = nodeData.nodes;
+    } else if ("id" in nodeData || "nodeId" in nodeData) {
+      rawNodes = [nodeData as RawFigmaNodeInput];
+    }
+  }
+
+  const nodes: UiLevelNodeSpec[] = rawNodes.map((n, index) => {
+    const id = String(n.id || n.nodeId || `node-${index + 1}`);
+    const box = n.rect ?? n.bounds ?? n.absoluteBoundingBox ?? {};
+    return {
+      id,
+      figmaId: id,
+      selector: n.selector || `[data-node-id="${id}"]`,
+      rect: {
+        x: toFiniteNumber(box.x, 0),
+        y: toFiniteNumber(box.y, 0),
+        width: toFiniteNumber(box.width, 100),
+        height: toFiniteNumber(box.height, 50),
+      },
+      styles: n.styles || {},
+    };
+  });
+
+  return {
+    adapter: "figma",
+    viewport,
+    nodes,
+    ...(options.imagePath ? { imagePath: options.imagePath } : {}),
+  };
+}
+
+/**
+ * Builds a ui-level selectorMap from either native top-level figcp.map.json
+ * or a `{ components: { ... } }` wrapper, merging explicit selectorOverrides.
+ */
+export function buildSelectorMap(
+  codeConnectMap: Record<string, any> | null | undefined,
+  selectorOverrides: Record<string, string> = {},
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  const source =
+    codeConnectMap &&
+    typeof codeConnectMap.components === "object" &&
+    codeConnectMap.components !== null &&
+    !Array.isArray(codeConnectMap.components) &&
+    typeof codeConnectMap.components.file !== "string"
+      ? (codeConnectMap.components as Record<string, any>)
+      : (codeConnectMap || {});
+
+  for (const [key, comp] of Object.entries(source)) {
+    if (!comp || typeof comp !== "object") continue;
+    if (selectorOverrides[key]) {
+      map[key] = selectorOverrides[key];
+    } else if (typeof comp.selector === "string" && comp.selector.trim()) {
+      map[key] = comp.selector;
+    } else {
+      map[key] = `[data-component="${key}"]`;
+    }
+  }
+
+  for (const [key, selector] of Object.entries(selectorOverrides)) {
+    if (!map[key] && selector) {
+      map[key] = selector;
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Extracts `{ [selector]: figmaId }` / `{ [figmaId]: selector }` pairs from attached
+ * Code Connect metadata on a DesignContextNode tree.
+ */
+export function extractSelectorMapFromTree(root: DesignContextNode): Record<string, string> {
+  const map: Record<string, string> = {};
+  function walk(node: DesignContextNode): void {
+    if (node.codeConnect?.selector && node.id) {
+      map[node.codeConnect.selector] = node.id;
+    }
+    if (node.children) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
+  }
+  walk(root);
+  return map;
 }

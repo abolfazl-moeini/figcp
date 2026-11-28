@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, it } from "node:test";
@@ -105,6 +105,7 @@ describe("MCP 7-tool server", () => {
                 layoutMode: "HORIZONTAL",
                 component: { id: "comp-1", name: "SearchBox" },
               },
+              screenshotBase64: "iVBORw==",
             },
             logs: [],
           };
@@ -157,13 +158,32 @@ describe("MCP 7-tool server", () => {
       assert.equal(compactRes.isError??false,false);
       assert.ok((compactRes.content as Array<{text:string}>)[0]!.text.includes("#"));
 
-      const ctxRes = await client.callTool({
-        name: "get_design_context",
-        arguments: { nodeId: "100:1" },
-      });
-      assert.equal(ctxRes.isError ?? false, false);
-      const ctxText = (ctxRes.content as Array<{ text: string }>)[0]!.text;
-      assert.ok(ctxText.includes("SearchBox"));
+      const tmpWorkspace = mkdtempSync(join(tmpdir(), "figcp-mcp-uilevel-"));
+      try {
+        const exportDir = join(tmpWorkspace, "uilevel-out");
+        writeFileSync(
+          join(tmpWorkspace, "figcp.map.json"),
+          JSON.stringify({ SearchBox: { file: "src/SearchBox.tsx", selector: ".nik-search-box" } }),
+          "utf8",
+        );
+        const ctxRes = await client.callTool({
+          name: "get_design_context",
+          arguments: { nodeId: "100:1", workspaceDir: tmpWorkspace, exportUiLevelDir: exportDir },
+        });
+        assert.equal(ctxRes.isError ?? false, false);
+        const ctxText = (ctxRes.content as Array<{ text: string }>)[0]!.text;
+        assert.ok(ctxText.includes("SearchBox"));
+        assert.ok(existsSync(join(exportDir, "spec.json")));
+        assert.ok(existsSync(join(exportDir, "reference.png")));
+        assert.ok(existsSync(join(exportDir, "selector-map.json")));
+        assert.deepEqual(
+          JSON.parse(readFileSync(join(exportDir, "selector-map.json"), "utf8")),
+          { ".nik-search-box": "100:1" },
+        );
+        assert.ok(ctxText.includes("--selector-map"));
+      } finally {
+        rmSync(tmpWorkspace, { recursive: true, force: true });
+      }
 
       const assetRes = await client.callTool({
         name: "export_node_assets",
