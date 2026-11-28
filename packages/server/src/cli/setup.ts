@@ -275,8 +275,9 @@ export function runSetup(options: SetupOptions = {}): SetupResult {
       networkAccess?: { devAllowedDomains?: string[] };
     };
     if (manifestObj.networkAccess && Array.isArray(manifestObj.networkAccess.devAllowedDomains)) {
+      // Re-bake the chosen bridge port but keep every loopback family (127.0.0.1
+      // and localhost) — the UI dials 127.0.0.1 and older installs may use localhost.
       manifestObj.networkAccess.devAllowedDomains = manifestObj.networkAccess.devAllowedDomains
-        .filter((domain) => !domain.includes("127.0.0.1"))
         .map((domain) => domain.replace(/:\d+$/, `:${port}`));
     }
     writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`, "utf8");

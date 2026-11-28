@@ -320,6 +320,42 @@ describe("CLI --setup installer", () => {
     }
   });
 
+  it("re-bakes the port into installed manifest devAllowedDomains without dropping loopback families", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "figcp-setup-manifest-"));
+    const fakeDist = mkdtempSync(join(tmpdir(), "figcp-dist-manifest-"));
+
+    try {
+      writeFileSync(join(fakeDist, "manifest.json"), JSON.stringify({
+        networkAccess: {
+          allowedDomains: ["none"],
+          devAllowedDomains: [
+            "http://127.0.0.1:1994",
+            "ws://127.0.0.1:1994",
+            "http://localhost:1994",
+            "ws://localhost:1994",
+          ],
+        },
+      }), "utf8");
+      writeFileSync(join(fakeDist, "code.js"), "", "utf8");
+      writeFileSync(join(fakeDist, "ui.template.html"), "", "utf8");
+
+      const res = runSetup({ homeDir: fakeHome, pluginDistDir: fakeDist, port: 2026 });
+      const installed = JSON.parse(readFileSync(join(res.pluginDir, "manifest.json"), "utf8")) as {
+        networkAccess?: { allowedDomains?: string[]; devAllowedDomains?: string[] };
+      };
+      assert.deepEqual(installed.networkAccess?.devAllowedDomains, [
+        "http://127.0.0.1:2026",
+        "ws://127.0.0.1:2026",
+        "http://localhost:2026",
+        "ws://localhost:2026",
+      ]);
+      assert.deepEqual(installed.networkAccess?.allowedDomains, ["none"]);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(fakeDist, { recursive: true, force: true });
+    }
+  });
+
   it("respects FIGCP_HOME over default userHome/.figcp in runSetup", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "figcp-home-"));
     const customFigcpHome = mkdtempSync(join(tmpdir(), "figcp-env-home-"));
