@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveFigcpHome } from "../auth.ts";
+import { antigravityMcpConfigPath } from "./setup.ts";
 import { detectUiLevel, getUiLevelConfig } from "./ui-level-addon.ts";
 
 export interface DoctorCheck {
@@ -79,7 +80,7 @@ export async function runDoctor(options: {
   // 4. Client MCP Configurations
   const clients: Array<{ name: string; path: string; type: "json" | "toml" }> = [
     { name: "Cursor", path: join(userHome, ".cursor", "mcp.json"), type: "json" },
-    { name: "Antigravity", path: join(userHome, ".gemini", "antigravity", "mcp_config.json"), type: "json" },
+    { name: "Antigravity", path: antigravityMcpConfigPath(userHome), type: "json" },
     { name: "Claude Code", path: join(userHome, ".claude.json"), type: "json" },
     { name: "Codex CLI", path: join(userHome, ".codex", "config.toml"), type: "toml" },
     { name: "OpenCode", path: join(userHome, ".config", "opencode", "opencode.json"), type: "json" },

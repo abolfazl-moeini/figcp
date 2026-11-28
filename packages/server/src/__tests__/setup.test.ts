@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { runDoctor } from "../cli/doctor.ts";
-import { mergeTomlServerEntry, runSetup } from "../cli/setup.ts";
+import { antigravityConfigDir, antigravityMcpConfigPath, mergeTomlServerEntry, runSetup } from "../cli/setup.ts";
 
 describe("CLI --setup installer", () => {
   it("writes plugin files with baked token/port and merges MCP client configs (Cursor stdio + OpenCode V2) with preserved backups", () => {
@@ -176,6 +176,147 @@ describe("CLI --setup installer", () => {
       assert.ok(updated.includes("[tui]\nenabled = true"));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers figcp in ~/.gemini/config/mcp_config.json (Antigravity 2.x global config path)", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "figcp-setup-antigravity-"));
+    const fakeDist = mkdtempSync(join(tmpdir(), "figcp-dist-antigravity-"));
+
+    try {
+      writeFileSync(join(fakeDist, "manifest.json"), "{}", "utf8");
+      writeFileSync(join(fakeDist, "code.js"), "", "utf8");
+      writeFileSync(join(fakeDist, "ui.template.html"), "", "utf8");
+
+      // Antigravity 2.x customization root with an existing global MCP config
+      mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+      writeFileSync(
+        join(fakeHome, ".gemini", "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { existing: { command: "echo" } } }),
+        "utf8",
+      );
+
+      runSetup({ homeDir: fakeHome, pluginDistDir: fakeDist });
+
+      const cfg = JSON.parse(readFileSync(join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8"));
+      assert.ok(cfg.mcpServers.existing);
+      assert.equal(cfg.mcpServers.figcp.type, "stdio");
+      // The legacy ~/.gemini/antigravity location must NOT be created on 2.x installs
+      assert.equal(existsSync(join(fakeHome, ".gemini", "antigravity", "mcp_config.json")), false);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(fakeDist, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to legacy ~/.gemini/antigravity/mcp_config.json on older installs without a config dir", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "figcp-setup-antigravity-legacy-"));
+    const fakeDist = mkdtempSync(join(tmpdir(), "figcp-dist-antigravity-legacy-"));
+
+    try {
+      writeFileSync(join(fakeDist, "manifest.json"), "{}", "utf8");
+      writeFileSync(join(fakeDist, "code.js"), "", "utf8");
+      writeFileSync(join(fakeDist, "ui.template.html"), "", "utf8");
+
+      // Old Antigravity install: only the legacy directory exists
+      mkdirSync(join(fakeHome, ".gemini", "antigravity"), { recursive: true });
+
+      runSetup({ homeDir: fakeHome, pluginDistDir: fakeDist });
+
+      const cfg = JSON.parse(readFileSync(join(fakeHome, ".gemini", "antigravity", "mcp_config.json"), "utf8"));
+      assert.equal(cfg.mcpServers.figcp.type, "stdio");
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(fakeDist, { recursive: true, force: true });
+    }
+  });
+
+  it("installs the Antigravity skill into ~/.gemini/config/skills (2.x customization root)", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "figcp-setup-skill-"));
+    const fakeDist = mkdtempSync(join(tmpdir(), "figcp-dist-skill-"));
+
+    try {
+      writeFileSync(join(fakeDist, "manifest.json"), "{}", "utf8");
+      writeFileSync(join(fakeDist, "code.js"), "", "utf8");
+      writeFileSync(join(fakeDist, "ui.template.html"), "", "utf8");
+
+      mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+      mkdirSync(join(fakeHome, ".agents"), { recursive: true });
+
+      const res = runSetup({ homeDir: fakeHome, pluginDistDir: fakeDist, installSkill: true });
+
+      assert.equal(
+        existsSync(join(fakeHome, ".gemini", "config", "skills", "figcp", "SKILL.md")),
+        true,
+        "SKILL.md must land in ~/.gemini/config/skills (documented Antigravity 2.x skills root)",
+      );
+      assert.ok(res.installedSkills?.includes(join(fakeHome, ".gemini", "config", "skills", "figcp", "SKILL.md")));
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(fakeDist, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor detects Antigravity configured in ~/.gemini/config/mcp_config.json", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "figcp-doctor-antigravity-"));
+    const fakeFigcpHome = join(fakeHome, ".figcp-home");
+
+    try {
+      mkdirSync(join(fakeFigcpHome, "plugin"), { recursive: true });
+      writeFileSync(join(fakeFigcpHome, "token"), "a".repeat(32), { encoding: "utf8", mode: 0o600 });
+      for (const f of ["manifest.json", "code.js", "ui.html"]) {
+        writeFileSync(join(fakeFigcpHome, "plugin", f), "{}", "utf8");
+      }
+
+      mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+      writeFileSync(
+        join(fakeHome, ".gemini", "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { figcp: { type: "stdio", command: "node" } } }),
+        "utf8",
+      );
+
+      const report = await runDoctor({ homeDir: fakeHome, figcpHome: fakeFigcpHome, port: 59731 });
+      const clientsCheck = report.checks.find((c) => c.name === "MCP Client Integrations");
+      assert.ok(clientsCheck?.ok);
+      assert.ok(
+        clientsCheck.message.includes("Antigravity"),
+        `doctor must detect Antigravity via ~/.gemini/config/mcp_config.json, got: ${clientsCheck.message}`,
+      );
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the Antigravity customization root: config dir wins, legacy dir fallback, config default", () => {
+    const configDir = (home: string) => join(home, ".gemini", "config");
+    const legacyDir = (home: string) => join(home, ".gemini", "antigravity");
+
+    // 1. Antigravity 2.x install: config dir exists -> wins over legacy
+    const modernHome = mkdtempSync(join(tmpdir(), "figcp-agy-modern-"));
+    try {
+      mkdirSync(configDir(modernHome), { recursive: true });
+      mkdirSync(legacyDir(modernHome), { recursive: true });
+      assert.equal(antigravityConfigDir(modernHome), configDir(modernHome));
+      assert.equal(antigravityMcpConfigPath(modernHome), join(configDir(modernHome), "mcp_config.json"));
+    } finally {
+      rmSync(modernHome, { recursive: true, force: true });
+    }
+
+    // 2. Old install: only the legacy dir exists -> fallback
+    const legacyHome = mkdtempSync(join(tmpdir(), "figcp-agy-legacy-"));
+    try {
+      mkdirSync(legacyDir(legacyHome), { recursive: true });
+      assert.equal(antigravityConfigDir(legacyHome), legacyDir(legacyHome));
+    } finally {
+      rmSync(legacyHome, { recursive: true, force: true });
+    }
+
+    // 3. Fresh/no install: neither dir exists -> documented config default
+    const emptyHome = mkdtempSync(join(tmpdir(), "figcp-agy-empty-"));
+    try {
+      assert.equal(antigravityConfigDir(emptyHome), configDir(emptyHome));
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true });
     }
   });
 

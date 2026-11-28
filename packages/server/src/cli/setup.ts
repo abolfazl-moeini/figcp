@@ -28,6 +28,24 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
+/**
+ * Antigravity 2.x customization root. The language_server reads the global MCP
+ * config and skills from `~/.gemini/config/` (see https://antigravity.google/docs/mcp);
+ * the legacy `~/.gemini/antigravity/` location is only used for older installs
+ * that already have data there.
+ */
+export function antigravityConfigDir(userHome: string): string {
+  const configDir = join(userHome, ".gemini", "config");
+  if (existsSync(configDir)) return configDir;
+  const legacyDir = join(userHome, ".gemini", "antigravity");
+  if (existsSync(legacyDir)) return legacyDir;
+  return configDir;
+}
+
+export function antigravityMcpConfigPath(userHome: string): string {
+  return join(antigravityConfigDir(userHome), "mcp_config.json");
+}
+
 function defaultPluginDistDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -308,7 +326,7 @@ export function runSetup(options: SetupOptions = {}): SetupResult {
     { name: "Cursor", path: join(userHome, ".cursor", "mcp.json"), sectionPath: ["mcpServers"], value: stdioEntry },
     {
       name: "Antigravity",
-      path: join(userHome, ".gemini", "antigravity", "mcp_config.json"),
+      path: antigravityMcpConfigPath(userHome),
       sectionPath: ["mcpServers"],
       value: stdioEntry,
     },
@@ -387,7 +405,7 @@ export function runSetup(options: SetupOptions = {}): SetupResult {
 
     if (skillSrc) {
       const skillDestinations = [
-        join(userHome, ".gemini", "antigravity", "skills", "figcp"),
+        join(antigravityConfigDir(userHome), "skills", "figcp"),
         join(userHome, ".agents", "skills", "figcp"),
       ];
       for (const destDir of skillDestinations) {

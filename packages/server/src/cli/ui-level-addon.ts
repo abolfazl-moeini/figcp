@@ -3,7 +3,7 @@ import { delimiter, join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolveFigcpHome } from "../auth.ts";
-import { mergeJsonMcpConfig, mergeTomlServerEntry } from "./setup.ts";
+import { antigravityMcpConfigPath, mergeJsonMcpConfig, mergeTomlServerEntry } from "./setup.ts";
 
 export type UiLevelState = "disabled" | "enabled" | "declined";
 
@@ -105,7 +105,7 @@ export function registerUiLevelMcpClients(options: RegisterUiLevelOptions = {}):
     { name: "Cursor", path: join(userHome, ".cursor", "mcp.json"), sectionPath: ["mcpServers"], value: stdioEntry },
     {
       name: "Antigravity",
-      path: join(userHome, ".gemini", "antigravity", "mcp_config.json"),
+      path: antigravityMcpConfigPath(userHome),
       sectionPath: ["mcpServers"],
       value: stdioEntry,
     },

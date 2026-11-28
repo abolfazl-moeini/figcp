@@ -66,7 +66,7 @@ npm run doctor    # verify local environment and bridge health
 
 `npm run setup` installs the plugin with a baked loopback token (`~/.figcp/token`), installs `SKILL.md`, and registers `figcp` in your MCP clients (with automatic `.figcp.bak` backups):
 - **Cursor**: `~/.cursor/mcp.json`
-- **Antigravity**: `~/.gemini/antigravity/mcp_config.json`
+- **Antigravity**: `~/.gemini/config/mcp_config.json` (falls back to the legacy `~/.gemini/antigravity/mcp_config.json` on older installs)
 - **Claude Code**: `~/.claude.json` (configured only if Claude Code is present)
 - **Codex CLI**: `~/.codex/config.toml` (configured only if Codex CLI is present)
 - **OpenCode**: `~/.config/opencode/opencode.json`
