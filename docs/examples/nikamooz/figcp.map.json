@@ -1,0 +1,27 @@
+{
+  "NikamoozHero": {
+    "file": "nikamooz-single-product.html",
+    "selector": ".nik-hero",
+    "description": "Hero section with video preview, pricing CTA, and trust signals"
+  },
+  "NikamoozSyllabus": {
+    "file": "nikamooz-single-product.html",
+    "selector": ".nik-syllabus-list",
+    "description": "Interactive accordion syllabus listing course sections and duration"
+  },
+  "NikamoozPathCard": {
+    "file": "nikamooz-single-product.html",
+    "selector": ".nik-path-steps",
+    "description": "Sequential learning path cards highlighting the current active step"
+  },
+  "NikamoozCertificate": {
+    "file": "nikamooz-single-product.html",
+    "selector": ".nik-certificate-card",
+    "description": "Dual certification preview card for Persian and English credentials"
+  },
+  "NikamoozInstructor": {
+    "file": "nikamooz-single-product.html",
+    "selector": ".nik-instructor-card",
+    "description": "Instructor biography card with credential badges and social handles"
+  }
+}
