@@ -180,6 +180,8 @@ figma.ui.onmessage = async (msg: unknown) => {
           pageName: figma.currentPage.name,
           changeSeq,
           manualChanges: changes,
+          selection: figma.currentPage.selection.slice(0, 20).map((node) => ({ id: node.id, name: node.name, type: node.type, width: "width" in node ? node.width : undefined, height: "height" in node ? node.height : undefined })),
+          selectionCount: figma.currentPage.selection.length,
         },
         logs: [],
         durationMs: Date.now() - startedAt,
@@ -193,9 +195,11 @@ figma.ui.onmessage = async (msg: unknown) => {
       if (req.method === "run_figma_js") {
         const code = typeof params.code === "string" ? params.code : "";
         const commitUndo = typeof params.commitUndo === "boolean" ? params.commitUndo : true;
+        const rollbackOnError = typeof params.rollbackOnError === "boolean" ? params.rollbackOnError : true;
         const outcome = await executor.execute(code, figma, helpersFactory, {
           timeoutMs: req.timeoutMs,
           commitUndo,
+          rollbackOnError,
         });
         const response: RpcResponse = outcome.ok
           ? {

@@ -182,4 +182,32 @@ describe("@figcp/linter", () => {
     assert.equal(issues.some((issue) => issue.rule === "sibling-overlap"), false);
     assert.ok(issues.some((issue) => issue.rule === "overlap-check-truncated"));
   });
+
+  it("reports RTL container alignment and horizontal order hints", () => {
+    const text:any={id:"t",name:"title",type:"TEXT",characters:"سلام",textAlignHorizontal:"RIGHT",absoluteBoundingBox:{x:40,y:0,width:80,height:20}};
+    const icon:any={id:"i",name:"icon",type:"VECTOR",absoluteBoundingBox:{x:0,y:0,width:16,height:16}};
+    const row:any={id:"r",name:"row",type:"FRAME",layoutMode:"HORIZONTAL",primaryAxisAlignItems:"MIN",primaryAxisSizingMode:"FIXED",absoluteBoundingBox:{x:0,y:0,width:160,height:24},children:[icon,text]};
+    const issues=lintNodeTree(row);
+    assert.ok(issues.some(x=>x.rule==="rtl-horizontal-order"&&x.severity==="info"));
+    assert.ok(issues.some(x=>x.rule==="rtl-container-alignment"&&x.severity==="warning"));
+    row.children=[text,{...icon,absoluteBoundingBox:{x:130,y:0,width:16,height:16}}];
+    assert.ok(!lintNodeTree(row).some(x=>x.rule==="rtl-horizontal-order"));
+
+    // Hidden / absolute / punctuation-only children must not false-trigger RTL container rules
+    const cleanRow: any = {
+      id: "r2",
+      name: "cleanRow",
+      type: "FRAME",
+      layoutMode: "HORIZONTAL",
+      primaryAxisAlignItems: "MIN",
+      primaryAxisSizingMode: "FIXED",
+      absoluteBoundingBox: { x: 0, y: 0, width: 160, height: 24 },
+      children: [
+        { id: "d1", name: "digits", type: "TEXT", characters: "123٤٥٦ !؟", textAlignHorizontal: "LEFT", absoluteBoundingBox: { x: 40, y: 0, width: 60, height: 20 } },
+        { id: "h1", name: "hidden", type: "TEXT", visible: false, characters: "مخفی", textAlignHorizontal: "RIGHT", absoluteBoundingBox: { x: 40, y: 0, width: 60, height: 20 } },
+        { id: "a1", name: "abs", type: "VECTOR", layoutPositioning: "ABSOLUTE", absoluteBoundingBox: { x: 0, y: 0, width: 16, height: 16 } },
+      ],
+    };
+    assert.ok(!lintNodeTree(cleanRow).some((x) => x.rule === "rtl-container-alignment" || x.rule === "rtl-horizontal-order"));
+  });
 });

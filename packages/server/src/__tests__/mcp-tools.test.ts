@@ -89,7 +89,7 @@ describe("MCP 7-tool server", () => {
         if (req.method === "figma_status") {
           return {
             ok: true,
-            result: { fileKey: "ds-file", changeSeq: 0, manualChanges: [] },
+            result: { fileKey: "ds-file", changeSeq: 0, manualChanges: [], selection:[{id:"100:1",name:"Search Box",type:"FRAME",width:340,height:44}],selectionCount:1 },
             logs: [],
           };
         }
@@ -153,6 +153,9 @@ describe("MCP 7-tool server", () => {
         arguments: { format: "dtcg" },
       });
       assert.equal(dtcgRes.isError ?? false, false);
+      const compactRes=await client.callTool({name:"inspect_design_system",arguments:{format:"compact",includeComponents:false}});
+      assert.equal(compactRes.isError??false,false);
+      assert.ok((compactRes.content as Array<{text:string}>)[0]!.text.includes("#"));
 
       const ctxRes = await client.callTool({
         name: "get_design_context",
@@ -172,6 +175,8 @@ describe("MCP 7-tool server", () => {
       assert.equal(statusRes.isError ?? false, false);
       const statusText = (statusRes.content as Array<{ text: string }>)[0]!.text;
       assert.ok(statusText.includes("connectedFiles"));
+      assert.ok(statusText.includes("selectionCount"));
+      assert.ok(statusText.includes("pluginSkewWarning"));
       assert.ok(statusText.includes("ds-file"));
 
       // Connect second plugin and verify figma_status lists both without disambiguation error

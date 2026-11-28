@@ -15,7 +15,8 @@ Follow this 4-step closed loop whenever generating or modifying components in Fi
 
 ### Step 1 — Check Connection & Discover Design System
 1. Call `figma_status` to ensure Figma Desktop is connected and check for any manual user canvas edits (`manualChanges`).
-2. Call `inspect_design_system` (pass `fontQuery: "IRANSans"` for Persian projects) to inspect:
+   - Review `selection` and `pluginSkewWarning` before issuing changes.
+2. Call `inspect_design_system` with `format: "compact"` (use `includeComponents: false` on very large files; pass `fontQuery: "IRANSans"` for Persian projects) to inspect:
    - Local Variable Collections (tokens, aliases, resolved hex values)
    - Local Paint, Text, and Effect Styles
    - Component Sets & Standalone Components
@@ -23,6 +24,7 @@ Follow this 4-step closed loop whenever generating or modifying components in Fi
 
 ### Step 2 — Build Atomically with `run_figma_js`
 Execute creation in a single `run_figma_js` call:
+- Keep `rollbackOnError: true` (default) so newly created resources are removed if the script fails. Use `figcp.*` or `helpers.*` for `loadFontSmart`, `createText`, `createFrame`, `createRtlRow`, `fixRtlOrder`, and `autoBindTokens`.
 - **Strict Font Preflight**: Always call `await helpers.requireFont({ family: "...", style: "..." })` before editing text to fail fast if font weights are missing.
 - **Safe Layout**: Call `helpers.setAutoLayout(frame, { direction, spacing, padding, primaryAlign, counterAlign })` and `helpers.resizeFrameSafe(frame, w, h, { primary, counter })`.
 - **Token Binding**: Bind colors and spacing with `helpers.makeBoundPaint(colorVar)` and `helpers.bindVariable(node, field, variable)`.

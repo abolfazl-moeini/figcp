@@ -64,9 +64,196 @@ export interface MinimalFigmaForHelpers {
 }
 
 export function createPluginHelpers(figmaApi: MinimalFigmaForHelpers) {
+  const api = figmaApi as any;
+  const rtlPattern = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+  const normalizeFontStyle = (value: string): string => value.replace(/[-_\s]+/g, "").toLowerCase();
   return {
     hexToRgb,
     hexToRgba,
+
+    async loadFontSmart(familyOrName: string | FontName, styleOrOptions?: string | { fallbackFamily?: string }, maybeOptions: { fallbackFamily?: string } = {}) {
+      const requested = typeof familyOrName === "string" ? { family: familyOrName, style: typeof styleOrOptions === "string" ? styleOrOptions : "Regular" } : familyOrName;
+      const opts = (styleOrOptions !== null && typeof styleOrOptions === "object" ? styleOrOptions : maybeOptions) ?? {};
+      const available = await figmaApi.listAvailableFontsAsync();
+      const familyKey = normalizeFontStyle(requested.family);
+      let candidates = available.filter((f) => normalizeFontStyle(f.fontName.family) === familyKey);
+      let fallbackUsed = false;
+      if (!candidates.length) { fallbackUsed = true; const fallback = opts.fallbackFamily ?? "Inter"; candidates = available.filter((f) => normalizeFontStyle(f.fontName.family) === normalizeFontStyle(fallback)); }
+      if (!candidates.length) throw new Error(`No installed font found for ${requested.family} or fallback ${opts.fallbackFamily ?? "Inter"}.`);
+      const desired = normalizeFontStyle(requested.style);
+      const wantsItalic=desired.includes("italic");
+      const italicCandidates=candidates.filter((f)=>normalizeFontStyle(f.fontName.style).includes("italic")===wantsItalic);
+      if(italicCandidates.length)candidates=italicCandidates;
+      const exact = candidates.find((f) => normalizeFontStyle(f.fontName.style) === desired);
+      const weights: Record<string, number> = { thin:100, extralight:200, ultralight:200, light:300, regular:400, normal:400, medium:500, semibold:600, demibold:600, bold:700, extrabold:800, ultrabold:800, black:900, heavy:900 };
+      const desiredWeight = weights[desired.replace("italic", "")] ?? (Number(desired.replace("italic", "")) || 400);
+      const selected = exact ?? candidates.sort((a,b) => Math.abs((weights[normalizeFontStyle(a.fontName.style).replace("italic", "")] ?? 400)-desiredWeight)-Math.abs((weights[normalizeFontStyle(b.fontName.style).replace("italic", "")] ?? 400)-desiredWeight))[0]!;
+      await figmaApi.loadFontAsync(selected.fontName);
+      return { ...selected.fontName, fallbackUsed: fallbackUsed || !exact };
+    },
+
+    async createText(parent: any, characters: string, opts: any = {}) {
+      const node = api.createText();
+      const font = await this.loadFontSmart(opts.fontName ?? opts.fontFamily ?? "Inter", opts.fontStyle ?? "Regular", { fallbackFamily: opts.fallbackFamily });
+      node.fontName = { family: font.family, style: font.style };
+      node.characters = characters;
+      if (opts.fontSize !== undefined) node.fontSize = opts.fontSize;
+      if (opts.lineHeight !== undefined) node.lineHeight = opts.lineHeight;
+      if (opts.textAutoResize) node.textAutoResize = opts.textAutoResize;
+      const paintFromInput = (input: any): any => {
+        if (typeof input === "string") {
+          const rgba = hexToRgba(input);
+          return [{ type: "SOLID", color: { r: rgba.r, g: rgba.g, b: rgba.b }, ...(rgba.a < 1 ? { opacity: rgba.a } : {}) }];
+        }
+        return input?.id ? this.makeBoundPaint(input) : input;
+      };
+      if (opts.fills) node.fills = paintFromInput(opts.fills);
+      node.textAlignHorizontal = opts.textAlignHorizontal ?? (rtlPattern.test(characters) ? "RIGHT" : "LEFT");
+      if (opts.name) node.name = opts.name;
+      if (parent && typeof parent.appendChild === "function") parent.appendChild(node);
+      return node;
+    },
+
+    createFrame(parent: any, opts: any = {}) {
+      const node = api.createFrame();
+      node.name = opts.name ?? node.name;
+      if (opts.width !== undefined || opts.height !== undefined) this.resizeFrameSafe(node, opts.width ?? node.width, opts.height ?? node.height, opts.sizing ?? {});
+      if (opts.autoLayout) {
+        this.setAutoLayout(node, {
+          ...opts.autoLayout,
+          ...(opts.sizing?.primary && !opts.autoLayout.primarySizing ? { primarySizing: opts.sizing.primary } : {}),
+          ...(opts.sizing?.counter && !opts.autoLayout.counterSizing ? { counterSizing: opts.sizing.counter } : {}),
+        });
+      }
+      const paintFromInput = (input: any): any => {
+        if (typeof input === "string") {
+          const rgba = hexToRgba(input);
+          return [{ type: "SOLID", color: { r: rgba.r, g: rgba.g, b: rgba.b }, ...(rgba.a < 1 ? { opacity: rgba.a } : {}) }];
+        }
+        return input?.id ? this.makeBoundPaint(input) : input;
+      };
+      if (opts.fills) node.fills = paintFromInput(opts.fills);
+      if (opts.strokes) node.strokes = paintFromInput(opts.strokes);
+      if (opts.cornerRadius !== undefined) node.cornerRadius = opts.cornerRadius;
+      if (parent && typeof parent.appendChild === "function") parent.appendChild(node);
+      return node;
+    },
+
+    createRtlRow(parent: any, opts: any = {}) {
+      return this.createFrame(parent, { ...opts, autoLayout: { ...(opts.autoLayout ?? {}), direction: "HORIZONTAL", primaryAlign: opts.autoLayout?.primaryAlign ?? "MAX" } });
+    },
+
+    fixRtlOrder(frame: any) {
+      if (!frame || !Array.isArray(frame.children) || frame.children.length < 2) {
+        return frame?.children ?? [];
+      }
+      const children = [...frame.children].reverse();
+      if (typeof frame.insertChild === "function") children.forEach((child, index) => frame.insertChild(index, child));
+      else for (const child of children) frame.appendChild(child);
+      return children;
+    },
+
+    async autoBindTokens(rootNode: any, opts: any = {}) {
+      const vars: Variable[] = await api.variables.getLocalVariablesAsync();
+      const collections = opts.collectionHint ? await api.variables.getLocalVariableCollectionsAsync() : [];
+      const selectedCollection = opts.collectionHint ? collections.find((c: any) => c.name.includes(opts.collectionHint)) : undefined;
+      const pool = selectedCollection ? vars.filter((v: any) => v.variableCollectionId === selectedCollection.id) : vars;
+      const result = { boundFills: 0, boundStrokes: 0, boundSpacing: 0, boundRadius: 0, skippedAmbiguous: [] as string[] };
+      const cache = new Map<string, unknown>();
+      const resolve = async (v: any, hops = 0): Promise<unknown> => {
+        if (hops > 10) return undefined;
+        if (cache.has(v.id)) return cache.get(v.id);
+        const mode = Object.keys(v.valuesByMode ?? {})[0];
+        let val = mode ? v.valuesByMode[mode] : undefined;
+        if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS") {
+          const alias = vars.find((x: any) => x.id === val.id) ?? await api.variables.getVariableByIdAsync?.(val.id);
+          val = alias ? await resolve(alias, hops + 1) : undefined;
+        }
+        cache.set(v.id, val);
+        return val;
+      };
+      const colorHex = (v: any, opacityOverride?: number): string | null => {
+        const c = v?.color ?? v;
+        if (!c || typeof c.r !== "number" || typeof c.g !== "number" || typeof c.b !== "number") return null;
+        const alpha = (typeof c.a === "number" ? c.a : 1) * (typeof opacityOverride === "number" ? opacityOverride : 1);
+        return `#${[c.r, c.g, c.b].map((x: number) => Math.round(x * 255).toString(16).padStart(2, "0")).join("")}${alpha < 1 ? Math.round(alpha * 255).toString(16).padStart(2, "0") : ""}`.toLowerCase();
+      };
+      const hasBoundEntry = (boundVal: unknown, index?: number): boolean => {
+        if (Array.isArray(boundVal)) {
+          return index !== undefined ? boundVal[index] !== undefined : boundVal.length > 0;
+        }
+        return Boolean(boundVal);
+      };
+      const choose = async (value: string | number | null, preference: string[], label: string): Promise<Variable | null> => {
+        if (value === null) return null;
+        const matching: Variable[] = [];
+        for (const v of pool) {
+          const resolved = await resolve(v as any);
+          if (typeof value === "string" ? colorHex(resolved) === value.toLowerCase() : resolved === value) {
+            matching.push(v);
+          }
+        }
+        if (!matching.length) return null;
+        matching.sort((a: any, b: any) => Number(!preference.some((p) => a.name.toLowerCase().includes(p))) - Number(!preference.some((p) => b.name.toLowerCase().includes(p))));
+        const top = matching.filter((v: any) => preference.some((p) => v.name.toLowerCase().includes(p)));
+        if (opts.strict && matching.length > 1 && top.length !== 1) {
+          result.skippedAmbiguous.push(label);
+          return null;
+        }
+        return matching[0] ?? null;
+      };
+      const visit = async (node: any): Promise<void> => {
+        const binds = node.boundVariables ?? {};
+        const fills = Array.isArray(node.fills) ? node.fills : [];
+        const fillsCopy = [...fills];
+        let fillsChanged = false;
+        for (let i = 0; opts.bindFills !== false && i < fills.length; i++) {
+          const p = fills[i];
+          if (p?.type !== "SOLID" || p.visible === false || p.boundVariables?.color || hasBoundEntry(binds.fills, i)) continue;
+          const v = await choose(colorHex(p.color, p.opacity), node.type === "TEXT" ? ["text", "ink", "fg"] : ["bg", "surface"], `${node.name}.fills`);
+          if (v) {
+            fillsCopy[i] = api.variables.setBoundVariableForPaint(p, "color", v);
+            fillsChanged = true;
+            result.boundFills++;
+          }
+        }
+        if (fillsChanged) node.fills = fillsCopy;
+
+        const strokes = Array.isArray(node.strokes) ? node.strokes : [];
+        const strokesCopy = [...strokes];
+        let strokesChanged = false;
+        for (let i = 0; opts.bindStrokes !== false && i < strokes.length; i++) {
+          const p = strokes[i];
+          if (p?.type !== "SOLID" || p.visible === false || p.boundVariables?.color || hasBoundEntry(binds.strokes, i)) continue;
+          const v = await choose(colorHex(p.color, p.opacity), ["border", "stroke"], `${node.name}.strokes`);
+          if (v) {
+            strokesCopy[i] = api.variables.setBoundVariableForPaint(p, "color", v);
+            strokesChanged = true;
+            result.boundStrokes++;
+          }
+        }
+        if (strokesChanged) node.strokes = strokesCopy;
+        const isAutoLayout = typeof node.layoutMode === "string" && node.layoutMode !== "NONE";
+        const hasAutoLayoutProps = isAutoLayout || (node.layoutMode === undefined && typeof node.itemSpacing === "number");
+        if (opts.bindSpacing !== false && hasAutoLayoutProps && !binds.itemSpacing && typeof node.itemSpacing === "number" && node.itemSpacing > 0) {
+          const v = await choose(node.itemSpacing, ["space", "gap", "pad"], `${node.name}.itemSpacing`);
+          if (v) { node.setBoundVariable?.("itemSpacing", v); result.boundSpacing++; }
+        }
+        if (opts.bindRadius !== false && !binds.cornerRadius && typeof node.cornerRadius === "number" && node.cornerRadius > 0) {
+          const v = await choose(node.cornerRadius, ["radius", "corner"], `${node.name}.cornerRadius`);
+          if (v) { node.setBoundVariable?.("cornerRadius", v); result.boundRadius++; }
+        }
+        for (const key of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]) {
+          if (opts.bindSpacing !== false && hasAutoLayoutProps && !binds[key] && typeof node[key] === "number" && node[key] > 0) {
+            const v = await choose(node[key], ["space", "gap", "pad"], `${node.name}.${key}`);
+            if (v) { node.setBoundVariable?.(key, v); result.boundSpacing++; }
+          }
+        }
+        if (Array.isArray(node.children)) for (const child of node.children) await visit(child);
+      };
+      await visit(rootNode);
+      return result;
+    },
 
     async requireFont(fontName: FontName): Promise<void> {
       const available = await figmaApi.listAvailableFontsAsync();

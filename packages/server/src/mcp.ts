@@ -1,10 +1,12 @@
 import { lintNodeTree } from "@figcp/linter";
 import {
   DesignSystemSnapshotSchema,
+  MIN_COMPATIBLE_PLUGIN_VERSION,
   ExportNodeAssetsResultSchema,
   GetDesignContextResultSchema,
   InspectNodeBoundsResultSchema,
   normalizeNodeId,
+  toCompactDesignSystem,
   toDtcgTokens,
   toUiLevelNormalizedSpec,
   type DesignContextNode,
@@ -144,6 +146,18 @@ async function safeSendCommand(
   }
 }
 
+function compareSemver(a: string, b: string): number {
+  const pa = a.split("-")[0]?.split(".").map((n) => Number.parseInt(n, 10) || 0) ?? [0];
+  const pb = b.split("-")[0]?.split(".").map((n) => Number.parseInt(n, 10) || 0) ?? [0];
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
 export function createFigcpMcpServer(transport: TransportNode): McpServer {
   const server = new McpServer({
     name: "figcp",
@@ -186,6 +200,13 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         };
       }
 
+      const hasSkewedPlugin = connectedFiles.some(
+        (f: any) => typeof f.pluginVersion === "string" && compareSemver(f.pluginVersion, MIN_COMPATIBLE_PLUGIN_VERSION) < 0,
+      );
+      const pluginSkewWarning = hasSkewedPlugin
+        ? `Connected figcp plugin is older than ${MIN_COMPATIBLE_PLUGIN_VERSION}; run figcp --setup and reload the plugin.`
+        : undefined;
+
       if (!fileKey && connectedFiles.length > 1) {
         return {
           content: [
@@ -197,6 +218,7 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
                   port: transport.port,
                   connectedFiles,
                   status: "connected",
+                  ...(pluginSkewWarning ? { pluginSkewWarning } : {}),
                   hint: "Multiple Figma documents connected. Pass fileKey to inspect a specific document or view document changes.",
                 },
                 null,
@@ -225,6 +247,8 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         port: transport.port,
         connectedFiles,
         activeDocument: response.result,
+        ...((response.result as any)?.selectionCount !== undefined ? { selection: (response.result as any).selection, selectionCount: (response.result as any).selectionCount } : {}),
+        ...(pluginSkewWarning ? { pluginSkewWarning } : {}),
       };
 
       return {
@@ -235,17 +259,18 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
 
   server.tool(
     "run_figma_js",
-    "Execute arbitrary Figma Plugin API JavaScript inside the connected Figma Desktop file. Globals `figma` and `helpers` are in scope. Runs in a serial queue, captures console logs and stack traces, and checkpoints detected mutations by default (pass commitUndo=false to opt out). Undo applies to Figma's latest undo step and can include intervening user edits.",
+    "Execute arbitrary Figma Plugin API JavaScript inside the connected Figma Desktop file. Globals `figma`, `helpers`, and `figcp` are in scope. Runs in a serial queue, captures console logs and stack traces, rolls back newly created resources on failure by default (pass rollbackOnError=false to opt out), and checkpoints detected mutations on success (pass commitUndo=false to opt out).",
     {
-      code: z.string().min(1).describe("Async JavaScript body with `figma` and `helpers` in scope. Return JSON-serializable data."),
+      code: z.string().min(1).describe("Async JavaScript body with `figma`, `helpers`, and `figcp` in scope. Return JSON-serializable data."),
       fileKey: z.string().optional().describe("Target Figma fileKey (required only when multiple Figma files are connected)."),
       timeoutMs: z.number().int().positive().max(180_000).optional().describe("Execution timeout in ms (default 30000, max 180000)."),
       commitUndo: z.boolean().optional().describe("Checkpoint detected mutations (default true; pass false to opt out)."),
+      rollbackOnError: z.boolean().optional().default(true).describe("Remove resources created by this script if it fails (default true)."),
     },
-    async ({ code, fileKey, timeoutMs, commitUndo }) => {
+    async ({ code, fileKey, timeoutMs, commitUndo, rollbackOnError }) => {
       const response = await safeSendCommand(transport, {
         method: "run_figma_js",
-        params: { code, commitUndo: commitUndo ?? true },
+        params: { code, commitUndo: commitUndo ?? true, rollbackOnError },
         fileKey,
         timeoutMs: timeoutMs ?? 30_000,
       });
@@ -279,15 +304,17 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
       fontQuery: z.string().optional().describe("Case-insensitive substring to filter available local fonts (e.g. 'IRANSans')."),
       pageQuery: z.string().optional().describe("Optional case-insensitive substring to filter pages scanned for Component Sets."),
       maxPages: z.number().int().positive().max(200).optional().describe("Maximum number of pages to load/scan (default 50)."),
-      format: z.enum(["figma", "dtcg"]).optional().default("figma").describe("Output format: standard 'figma' snapshot or standard W3C 'dtcg' design tokens (compatible with Terrazzo and Tailwind v4)."),
+      includeComponents: z.boolean().optional().default(true).describe("Scan page components (set false for fast token/font discovery)."),
+      format: z.enum(["figma", "compact", "dtcg"]).optional().default("figma").describe("Output format: standard snapshot, compact Markdown, or W3C DTCG tokens."),
     },
-    async ({ fileKey, fontQuery, pageQuery, maxPages, format }) => {
+    async ({ fileKey, fontQuery, pageQuery, maxPages, includeComponents, format }) => {
       const response = await safeSendCommand(transport, {
         method: "inspect_design_system",
         params: {
           ...(fontQuery ? { fontQuery } : {}),
           ...(pageQuery ? { pageQuery } : {}),
           ...(maxPages !== undefined ? { maxPages } : {}),
+          includeComponents,
         },
         fileKey,
       });
@@ -327,6 +354,15 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
         };
       }
 
+      if (format === "compact") {
+        const compactText = toCompactDesignSystem(parsed.data);
+        if (Buffer.byteLength(compactText, "utf8") <= 65_536) {
+          return { content: [{ type: "text", text: compactText }] };
+        }
+        const spilled = spillLargePayload("inspect_design_system_compact", { compact: compactText });
+        return { content: [{ type: "text", text: spilled.text }] };
+      }
+
       const spilled = spillLargePayload("inspect_design_system", parsed.data);
       return {
         content: [{ type: "text", text: spilled.text }],
@@ -341,16 +377,18 @@ export function createFigcpMcpServer(transport: TransportNode): McpServer {
       nodeId: z.string().optional().describe("Target node ID ('5031:4449' or '5031-4449'). Defaults to current selection."),
       fileKey: z.string().optional().describe("Target Figma fileKey when multiple files are connected."),
       maxDepth: z.number().int().min(0).max(10).optional().describe("Maximum subtree traversal depth (default 4)."),
+      maxNodes: z.number().int().min(1).max(2000).optional().default(300).describe("Maximum number of nodes summarized."),
       includeScreenshot: z.boolean().optional().describe("Export PNG screenshot of the node and return it inline as an MCP image."),
       screenshotScale: z.number().min(0.5).max(4).optional().describe("PNG export scale factor (default 2)."),
     },
-    async ({ nodeId, fileKey, maxDepth, includeScreenshot, screenshotScale }) => {
+    async ({ nodeId, fileKey, maxDepth, maxNodes, includeScreenshot, screenshotScale }) => {
       const normalized = nodeId ? normalizeNodeId(nodeId) : undefined;
       const response = await safeSendCommand(transport, {
         method: "inspect_node_bounds",
         params: {
           ...(normalized ? { nodeId: normalized } : {}),
           ...(maxDepth !== undefined ? { maxDepth } : {}),
+          maxNodes,
           ...(includeScreenshot !== undefined ? { includeScreenshot } : {}),
           ...(screenshotScale !== undefined ? { screenshotScale } : {}),
         },

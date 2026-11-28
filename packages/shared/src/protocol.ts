@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const MIN_COMPATIBLE_PLUGIN_VERSION = "0.3.0";
+
 export const RpcMethodSchema = z.enum([
   "ping",
   "run_figma_js",
@@ -44,6 +46,7 @@ export const RpcErrorPayloadSchema = z.object({
   name: z.string().default("Error"),
   message: z.string(),
   stack: z.string().optional(),
+  rolledBack: z.object({ attempted: z.number().int().nonnegative(), removed: z.number().int().nonnegative() }).optional(),
 });
 
 export type RpcErrorPayload = z.infer<typeof RpcErrorPayloadSchema>;
@@ -103,6 +106,9 @@ export interface NodeBoundsSummary {
   isMask?: boolean;
   clipsContent?: boolean;
   layoutMode?: LayoutMode;
+  primaryAxisAlignItems?: "MIN"|"CENTER"|"MAX"|"SPACE_BETWEEN";
+  counterAxisAlignItems?: "MIN"|"CENTER"|"MAX"|"BASELINE";
+  primaryAxisSizingMode?: "FIXED"|"AUTO";
   layoutPositioning?: "AUTO" | "ABSOLUTE";
   itemSpacing?: number;
   paddingTop?: number;
@@ -136,6 +142,9 @@ export const NodeBoundsSummarySchema: z.ZodType<NodeBoundsSummary> = z.lazy(() =
     isMask: z.boolean().optional(),
     clipsContent: z.boolean().optional(),
     layoutMode: LayoutModeSchema.optional(),
+    primaryAxisAlignItems: z.enum(["MIN","CENTER","MAX","SPACE_BETWEEN"]).optional(),
+    counterAxisAlignItems: z.enum(["MIN","CENTER","MAX","BASELINE"]).optional(),
+    primaryAxisSizingMode: z.enum(["FIXED","AUTO"]).optional(),
     layoutPositioning: z.enum(["AUTO", "ABSOLUTE"]).optional(),
     itemSpacing: z.number().optional(),
     paddingTop: z.number().optional(),
@@ -317,7 +326,7 @@ export const DesignContextNodeSchema: z.ZodType<Record<string, unknown>> = z.laz
           hex: z.string().optional(),
           opacity: z.number().optional(),
           boundVariable: z.string().optional(),
-        }),
+        }).passthrough(),
       )
       .optional(),
     strokes: z
@@ -327,7 +336,7 @@ export const DesignContextNodeSchema: z.ZodType<Record<string, unknown>> = z.laz
           opacity: z.number().optional(),
           boundVariable: z.string().optional(),
           width: z.number().optional(),
-        }),
+        }).passthrough(),
       )
       .optional(),
     cornerRadius: z.number().optional(),
@@ -350,7 +359,7 @@ export const DesignContextNodeSchema: z.ZodType<Record<string, unknown>> = z.laz
         lineHeight: z.union([z.string(), z.number()]).optional(),
         letterSpacing: z.union([z.string(), z.number()]).optional(),
         textAlign: z.string().optional(),
-      })
+      }).passthrough()
       .optional(),
     component: z
       .object({
@@ -360,7 +369,7 @@ export const DesignContextNodeSchema: z.ZodType<Record<string, unknown>> = z.laz
       })
       .optional(),
     children: z.array(DesignContextNodeSchema).optional(),
-  }),
+  }).passthrough(),
 );
 
 export const GetDesignContextResultSchema = z.object({

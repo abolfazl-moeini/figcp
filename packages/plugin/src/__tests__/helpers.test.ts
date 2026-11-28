@@ -16,6 +16,60 @@ describe("plugin helpers", () => {
     assert.throws(() => hexToRgba("#12345"), /Invalid hex color/);
   });
 
+  it("resolves smart fonts and creates RTL helpers", async () => {
+    const loaded: string[]=[];
+    const parent:any={children:[],appendChild(n:any){this.children.push(n);n.parent=this;}};
+    const api:any={createText:()=>({}),createFrame:()=>({width:0,height:0,resize(w:number,h:number){this.width=w;this.height=h;},children:[] as any[],appendChild(n:any){this.children.push(n);},insertChild(i:number,n:any){const old=this.children.indexOf(n);if(old>=0)this.children.splice(old,1);this.children.splice(i,0,n);}}),loadFontAsync:async(f:any)=>{loaded.push(f.style);},listAvailableFontsAsync:async()=>[{fontName:{family:"IRANSansXFaNum",style:"SemiBold"}},{fontName:{family:"IRANSansXFaNum",style:"Bold"}}],variables:{getLocalVariableCollectionsAsync:async()=>[],getLocalVariablesAsync:async()=>[],setBoundVariableForPaint:(p:any)=>p},currentPage:{selection:[]},viewport:{scrollAndZoomIntoView(){}}};
+    const h=createPluginHelpers(api);
+    const font=await h.loadFontSmart("IRANSansXFaNum","Semi Bold");
+    assert.equal(font.style,"SemiBold"); assert.equal(font.fallbackUsed,false);
+    const text=await h.createText(parent,"جستجو",{fontFamily:"IRANSansXFaNum"});
+    assert.equal(text.textAlignHorizontal,"RIGHT");
+    const row:any=h.createRtlRow(parent); row.appendChild({name:"title"});row.appendChild({name:"icon"});
+    h.fixRtlOrder(row);assert.equal(row.children[0]?.name,"icon");
+  });
+
+  it("auto-binds fill and spacing values from local variables", async () => {
+    const variable:any={id:"v1",name:"surface/card",valuesByMode:{m:{r:23/255,g:102/255,b:76/255,a:1}}};
+    const strokeVar:any={id:"v_stroke",name:"border/default",valuesByMode:{m:{r:1,g:0,b:0,a:1}}};
+    const aliasVar:any={id:"v_alias",name:"space/card-gap",variableCollectionId:"c_sem",valuesByMode:{m:{type:"VARIABLE_ALIAS",id:"v2"}}};
+    const spacing:any={id:"v2",name:"space/md",variableCollectionId:"c_prim",valuesByMode:{m:16}};
+    const zeroVar:any={id:"v_zero",name:"space/zero",variableCollectionId:"c_sem",valuesByMode:{m:0}};
+    let bound=0;
+    const root:any={
+      type:"FRAME",
+      name:"card",
+      layoutMode:"HORIZONTAL",
+      fills:[{type:"SOLID",color:{r:23/255,g:102/255,b:76/255}}],
+      strokes:[{type:"SOLID",color:{r:1,g:0,b:0}}],
+      itemSpacing:16,
+      paddingTop:0,
+      cornerRadius:0,
+      boundVariables:{fills:[],strokes:[]},
+      setBoundVariable:(field:string,variable:any)=>{if(field==="itemSpacing"){bound++;root.boundVariables.itemSpacing=variable;} else assert.fail(`Unexpected bind on ${field}`);},
+      children:[],
+    };
+    const api:any={
+      loadFontAsync:async()=>{},
+      listAvailableFontsAsync:async()=>[],
+      variables:{
+        getLocalVariableCollectionsAsync:async()=>[{id:"c_sem",name:"Semantic"},{id:"c_prim",name:"Primitives"}],
+        getLocalVariablesAsync:async()=>[variable,strokeVar,aliasVar,spacing,zeroVar],
+        setBoundVariableForPaint:(p:any)=>{bound++;return {...p,bound:true};},
+      },
+      currentPage:{selection:[]},
+      viewport:{scrollAndZoomIntoView(){}},
+    };
+    const result=await createPluginHelpers(api).autoBindTokens(root,{collectionHint:"Semantic"});
+    assert.equal(result.boundSpacing,1);
+    assert.equal(bound,1);
+
+    const fullResult=await createPluginHelpers(api).autoBindTokens(root);
+    assert.equal(fullResult.boundFills,1);
+    assert.equal(fullResult.boundStrokes,1);
+    assert.equal(bound,3);
+  });
+
   it("loads font BEFORE setting text characters in setTextSafe", async () => {
     const order: string[] = [];
     const helpers = createPluginHelpers({

@@ -81,6 +81,8 @@ describe("E2E Closed-Loop Pipeline 1", () => {
                   name: "Search Box",
                   type: "COMPONENT",
                   layoutMode: "HORIZONTAL",
+                  primaryAxisAlignItems:"MIN",
+                  primaryAxisSizingMode:"FIXED",
                   itemSpacing: 8,
                   hasVisibleSolidFill: true,
                   boundVariables: { fills: [{ id: "v1" }], itemSpacing: { id: "v_gap" } },
@@ -92,8 +94,9 @@ describe("E2E Closed-Loop Pipeline 1", () => {
                       type: "TEXT",
                       characters: "جستجو در دوره‌ها...",
                       textAlignHorizontal: "RIGHT",
-                      absoluteBoundingBox: { x: 12, y: 12, width: 280, height: 20 },
+                      absoluteBoundingBox: { x: 20, y: 12, width: 270, height: 20 },
                     },
+                    {id:"5031:10001",name:"Leading Icon",type:"VECTOR",absoluteBoundingBox:{x:0,y:0,width:16,height:16}},
                   ],
                 },
                 screenshotBase64: "iVBORw==",
@@ -151,6 +154,8 @@ describe("E2E Closed-Loop Pipeline 1", () => {
       });
       const dsText = (dsRes.content as Array<{ text: string }>)[0]!.text;
       assert.ok(dsText.includes("IRANSansXFaNum"));
+      const compactDs=await client.callTool({name:"inspect_design_system",arguments:{format:"compact",includeComponents:false}});
+      assert.equal(compactDs.isError??false,false);
 
       // 2. Execute script
       const execRes = await client.callTool({
@@ -169,7 +174,8 @@ describe("E2E Closed-Loop Pipeline 1", () => {
       const blocks = inspectRes.content as Array<{ type: string; text?: string; mimeType?: string }>;
       const inspectJson = JSON.parse(blocks[0]!.text!);
       assert.equal(inspectJson.node.id, "5031:9999");
-      assert.deepEqual(inspectJson.lintIssues, []);
+      assert.ok(inspectJson.lintIssues.some((i:any)=>i.rule==="rtl-container-alignment"));
+      assert.ok(inspectJson.lintIssues.some((i:any)=>i.rule==="rtl-horizontal-order"));
       assert.equal(blocks[1]?.type, "image");
 
       // 4. Undo
@@ -289,6 +295,7 @@ describe("E2E Closed-Loop Pipeline 1", () => {
       try {
         await plugin.connect();
         const listed = await client.listTools();
+        assert.equal(listed.tools.length,8);
         assert.ok(listed.tools.some((t) => t.name === "figma_status"));
         assert.ok(listed.tools.some((t) => t.name === "run_figma_js"));
         assert.ok(listed.tools.some((t) => t.name === "get_design_context"));

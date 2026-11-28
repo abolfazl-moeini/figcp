@@ -76,6 +76,63 @@ export function lintNodeTree(root: NodeBoundsSummary): LintIssue[] {
 
     // 2. Unbound Auto Layout spacing & padding
     if (node.layoutMode && node.layoutMode !== "NONE") {
+      const flowVisibleChildren = (node.children ?? []).filter(
+        (c) => c.visible !== false && c.opacity !== 0 && c.isMask !== true && c.layoutPositioning !== "ABSOLUTE",
+      );
+      const persianChildren = flowVisibleChildren.filter(
+        (c) =>
+          c.type === "TEXT" &&
+          typeof c.characters === "string" &&
+          Array.from(c.characters).some((char) => PERSIAN_ARABIC_LETTER_RE.test(char) && LETTER_RE.test(char)),
+      );
+      if (
+        persianChildren.length > 0 &&
+        ((node.layoutMode === "VERTICAL" && node.counterAxisAlignItems === "MIN") ||
+          (node.layoutMode === "HORIZONTAL" &&
+            node.primaryAxisAlignItems === "MIN" &&
+            node.primaryAxisSizingMode === "FIXED"))
+      ) {
+        issues.push({
+          rule: "rtl-container-alignment",
+          severity: "warning",
+          nodeId: node.id,
+          nodeName: node.name,
+          message: "Persian text may align to the wrong edge; verify Auto Layout alignment uses MAX for this RTL container.",
+        });
+      }
+      if (node.layoutMode === "HORIZONTAL") {
+        for (const text of persianChildren) {
+          const isSmallIconNode = (c: NodeBoundsSummary): boolean =>
+            (isVectorLike(c.type) || c.type === "FRAME" || c.type === "INSTANCE" || c.type === "GROUP") &&
+            Boolean(c.absoluteBoundingBox) &&
+            c.absoluteBoundingBox!.width <= 32 &&
+            c.absoluteBoundingBox!.height <= 32;
+          const icon = flowVisibleChildren.find(
+            (c) =>
+              c.id !== text.id &&
+              isSmallIconNode(c) &&
+              text.absoluteBoundingBox &&
+              c.absoluteBoundingBox!.x + c.absoluteBoundingBox!.width <= text.absoluteBoundingBox.x,
+          );
+          const rightIcon = flowVisibleChildren.some(
+            (c) =>
+              c.id !== text.id &&
+              isSmallIconNode(c) &&
+              text.absoluteBoundingBox &&
+              c.absoluteBoundingBox!.x >= text.absoluteBoundingBox.x + text.absoluteBoundingBox.width,
+          );
+          if (icon && !rightIcon) {
+            issues.push({
+              rule: "rtl-horizontal-order",
+              severity: "info",
+              nodeId: node.id,
+              nodeName: node.name,
+              message: "Small icon is left of Persian text; verify leading-icon placement for RTL (helpers.fixRtlOrder can reorder children).",
+            });
+            break;
+          }
+        }
+      }
       if (typeof node.itemSpacing === "number" && node.itemSpacing > 0 && !hasBoundKey(node.boundVariables, "itemSpacing")) {
         issues.push({
           rule: "unbound-spacing",

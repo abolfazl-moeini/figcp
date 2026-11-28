@@ -10,14 +10,15 @@ import {
 
 describe("plugin inspectors", () => {
   it("inspects variables (with alias resolution), styles, component sets, and filtered fonts", async () => {
+    let pageScans=0;
     const mockFigma = {
       root: {
         name: "Bidar DS",
         children: [
           {
             name: "Components",
-            loadAsync: async () => {},
-            findAll: () => [
+            loadAsync: async () => { pageScans++; },
+            findAll: () => { pageScans++; return [
               {
                 id: "10:1",
                 name: "Search Box",
@@ -25,7 +26,7 @@ describe("plugin inspectors", () => {
                 children: new Array(16).fill({}),
                 componentPropertyDefinitions: { Text: { type: "TEXT", defaultValue: "جستجو..." } },
               },
-            ],
+            ]; },
           },
         ],
       },
@@ -61,6 +62,9 @@ describe("plugin inspectors", () => {
     assert.equal(snapshot.componentSets[0]?.variantCount, 16);
     assert.equal(snapshot.fonts?.length, 1);
     assert.equal(snapshot.fonts?.[0]?.family, "IRANSansXFaNum");
+    pageScans=0;
+    await handleInspectDesignSystem(mockFigma,{includeComponents:false});
+    assert.equal(pageScans,0);
   });
 
   it("normalizes nodeId, inspects bounds, detects partial fill bindings, marks truncation, and caps PNG size", async () => {
@@ -108,6 +112,14 @@ describe("plugin inspectors", () => {
       () => handleInspectNodeBounds(mockFigma, { nodeId: "5031:4449", includeScreenshot: true }),
       /exceeds max safe payload/,
     );
+  });
+
+  it("caps node bounds traversal with maxNodes", async () => {
+    const root:any={id:"r",name:"root",type:"FRAME",visible:true,children:Array.from({length:8},(_,i)=>({id:`c${i}`,name:`child${i}`,type:"RECTANGLE",visible:true}))};
+    const api:any={currentPage:{selection:[root]}};
+    const out=await handleInspectNodeBounds(api,{maxNodes:3});
+    assert.equal(out.node.children?.length,2);
+    assert.equal(out.node.truncatedChildrenCount,6);
   });
 
   it("supports undo and version snapshot actions", async () => {

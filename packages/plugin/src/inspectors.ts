@@ -5,6 +5,7 @@ export interface InspectDesignSystemParams {
   fontQuery?: string;
   pageQuery?: string;
   maxPages?: number;
+  includeComponents?: boolean;
 }
 
 export interface InspectNodeBoundsParams {
@@ -12,6 +13,7 @@ export interface InspectNodeBoundsParams {
   maxDepth?: number;
   includeScreenshot?: boolean;
   screenshotScale?: number;
+  maxNodes?: number;
 }
 
 export interface UndoParams {
@@ -150,7 +152,7 @@ export async function handleInspectDesignSystem(
     ? allPages.filter((p) => p.name.toLowerCase().includes(pageFilter))
     : allPages;
   const maxPages = params.maxPages ?? 50;
-  const pagesToInspect = matchingPages.slice(0, maxPages);
+  const pagesToInspect = params.includeComponents === false ? [] : matchingPages.slice(0, maxPages);
   const truncated = matchingPages.length > pagesToInspect.length;
 
   const componentSets: DesignSystemSnapshot["componentSets"] = [];
@@ -277,7 +279,9 @@ function analyzeSolidPaints(
   return { hasVisibleSolid, unboundSolidCount };
 }
 
-function summarizeNode(node: SceneNode, depth: number, maxDepth: number): NodeBoundsSummary {
+function summarizeNode(node: SceneNode, depth: number, maxDepth: number, budget: { seen:number; max:number }): NodeBoundsSummary | null {
+  if (budget.seen >= budget.max) return null;
+  budget.seen++;
   const rec = node as unknown as Record<string, unknown>;
   const summary: NodeBoundsSummary = {
     id: node.id,
@@ -298,6 +302,9 @@ function summarizeNode(node: SceneNode, depth: number, maxDepth: number): NodeBo
   if ("layoutMode" in node && typeof rec.layoutMode === "string") {
     summary.layoutMode = rec.layoutMode as NodeBoundsSummary["layoutMode"];
   }
+  if (rec.primaryAxisAlignItems === "MIN" || rec.primaryAxisAlignItems === "CENTER" || rec.primaryAxisAlignItems === "MAX" || rec.primaryAxisAlignItems === "SPACE_BETWEEN") summary.primaryAxisAlignItems=rec.primaryAxisAlignItems;
+  if (rec.counterAxisAlignItems === "MIN" || rec.counterAxisAlignItems === "CENTER" || rec.counterAxisAlignItems === "MAX" || rec.counterAxisAlignItems === "BASELINE") summary.counterAxisAlignItems=rec.counterAxisAlignItems;
+  if (rec.primaryAxisSizingMode === "FIXED" || rec.primaryAxisSizingMode === "AUTO") summary.primaryAxisSizingMode=rec.primaryAxisSizingMode;
   if ("layoutPositioning" in node && typeof rec.layoutPositioning === "string") {
     summary.layoutPositioning = rec.layoutPositioning as NodeBoundsSummary["layoutPositioning"];
   }
@@ -351,7 +358,9 @@ function summarizeNode(node: SceneNode, depth: number, maxDepth: number): NodeBo
 
   if ("children" in node && Array.isArray(node.children)) {
     if (depth < maxDepth) {
-      summary.children = node.children.map((child) => summarizeNode(child, depth + 1, maxDepth));
+      const children=node.children.map((child) => summarizeNode(child, depth + 1, maxDepth, budget)).filter((child): child is NodeBoundsSummary => child!==null);
+      summary.children=children;
+      if(children.length<node.children.length) summary.truncatedChildrenCount=(summary.truncatedChildrenCount??0)+node.children.length-children.length;
     } else if (node.children.length > 0) {
       summary.truncatedChildrenCount = node.children.length;
     }
@@ -381,7 +390,7 @@ export async function handleInspectNodeBounds(
   }
 
   const maxDepth = params.maxDepth ?? 4;
-  const summary = summarizeNode(target, 0, maxDepth);
+  const summary = summarizeNode(target, 0, maxDepth, { seen:0, max:Math.max(1,Math.min(2000,params.maxNodes??300)) })!;
 
   let screenshotBase64: string | undefined;
   if (params.includeScreenshot) {

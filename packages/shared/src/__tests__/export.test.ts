@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { toDtcgTokens } from "../dtcg-export.ts";
+import { toCompactDesignSystem } from "../compact-export.ts";
 import type { DesignSystemSnapshot } from "../protocol.ts";
 import { DesignContextNodeSchema } from "../protocol.ts";
 import { toUiLevelNormalizedSpec, type DesignContextNode } from "../ui-level-export.ts";
 
 describe("DTCG & ui-level Cross-Contract Exporters", () => {
+  it("prints a compact design-system map with grouped font families", () => {
+    const snapshot:DesignSystemSnapshot={fileName:"File",currentPage:"Page",variableCollections:[{id:"c",name:"Colors",modes:[],variables:[{id:"v",name:"surface/card",resolvedType:"COLOR",valuesByMode:{m:"#ffffff"}}]}],styles:{paint:[],text:[],effect:[]},componentSets:[{id:"set",name:"Button",pageName:"Components",variantCount:4,properties:{}}],components:[],fonts:[{family:"IRANSansXFaNum",style:"Regular"},{family:"IRANSansXFaNum",style:"Bold"}]};
+    const compact=toCompactDesignSystem(snapshot);
+    assert.match(compact,/col Colors: surface\/card=#ffffff/);assert.match(compact,/set Button \(set\) \[4\]/);assert.match(compact,/font IRANSansXFaNum: Regular, Bold/);
+    assert.ok(Buffer.byteLength(compact,"utf8")<=Buffer.byteLength(JSON.stringify(snapshot,null,2),"utf8")*0.4);
+  });
   it("converts DesignSystemSnapshot to standard W3C DTCG tokens", () => {
     const mockSnapshot: DesignSystemSnapshot = {
       fileName: "Test DS",

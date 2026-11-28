@@ -3,6 +3,7 @@ import type { LogEntry, RpcErrorPayload } from "@figcp/shared";
 export interface ExecutionOptions {
   timeoutMs?: number;
   commitUndo?: boolean;
+  rollbackOnError?: boolean;
 }
 
 export interface ExecutionOutcome {
@@ -96,7 +97,12 @@ interface ExecutionState {
   aborted: boolean;
   mutated: boolean;
   checkpointAttempted: boolean;
+  createdResources: Array<{ kind: string; target: { remove?: () => void; removed?: boolean } }>;
 }
+
+const CREATION_METHODS = new Set([
+  "createFrame", "createText", "createRectangle", "createEllipse", "createComponent", "createVector", "createLine", "createPolygon", "createStar", "createSection", "createBooleanOperation", "createPage", "createNodeFromSvg", "createInstance", "clone", "createPaintStyle", "createTextStyle", "createEffectStyle", "createVariable", "createVariableCollection",
+]);
 
 const MUTATING_METHOD_RE =
   /^(create|append|insert|remove|resize|set|add|combine|group|ungroup|delete|rename|boolean|flatten|detach|swap|commit|trigger|clone|importComponentByKeyAsync)/i;
@@ -175,6 +181,10 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
             }
             const unwrappedArgs = args.map((arg) => unwrap(arg));
             const res = (value as (...a: unknown[]) => unknown).apply(innerTarget, unwrappedArgs);
+            if (CREATION_METHODS.has(propName) && res && typeof res === "object" && typeof (res as { remove?: unknown }).remove === "function") {
+              const kind = /Style/.test(propName) ? "style" : /VariableCollection/.test(propName) ? "collection" : /Variable/.test(propName) ? "variable" : "node";
+              state.createdResources.push({ kind, target: res as { remove?: () => void; removed?: boolean } });
+            }
             if (res && typeof (res as PromiseLike<unknown>).then === "function") {
               return Promise.resolve(res).then((resolved) => {
                 if (state.aborted) {
@@ -241,7 +251,7 @@ export class SerialPluginExecutor {
     const shouldCommitUndo = options.commitUndo ?? true;
 
     const logs: LogEntry[] = [];
-    const state: ExecutionState = { aborted: false, mutated: false, checkpointAttempted: false };
+    const state: ExecutionState = { aborted: false, mutated: false, checkpointAttempted: false, createdResources: [] };
     const origLog = console.log;
     const origWarn = console.warn;
     const origError = console.error;
@@ -282,11 +292,11 @@ export class SerialPluginExecutor {
       // Use indirect eval so it works inside Figma's QuickJS sandbox where
       // AsyncFunction constructor is restricted.
       const compiledFn = (0, eval)(
-        `(async function(figma, helpers, console, signal) {\n${code}\n})`,
-      ) as (f: unknown, h: unknown, c: unknown, s: unknown) => Promise<unknown>;
+        `(async function(figma, helpers, console, signal, figcp) {\n${code}\n})`,
+      ) as (f: unknown, h: unknown, c: unknown, s: unknown, p: unknown) => Promise<unknown>;
 
       const execPromise = Promise.resolve().then(() =>
-        compiledFn(guardedFigma, resolvedHelpers, scopedConsole, signal),
+        compiledFn(guardedFigma, resolvedHelpers, scopedConsole, signal, resolvedHelpers),
       );
 
       let rawResult: unknown;
@@ -310,7 +320,8 @@ export class SerialPluginExecutor {
         typeof (figmaApi as { commitUndo?: unknown }).commitUndo === "function"
       ) {
         state.checkpointAttempted = true;
-        (figmaApi as { commitUndo: () => void }).commitUndo();
+        try { (figmaApi as { commitUndo: () => void }).commitUndo(); }
+        catch (err) { logs.push({level:"warn",args:[`Undo checkpoint unavailable: ${err instanceof Error ? err.message : String(err)}`]}); }
       }
 
       return {
@@ -320,7 +331,17 @@ export class SerialPluginExecutor {
         durationMs: Date.now() - startedAt,
       };
     } catch (err) {
+      let rollback: { attempted: number; removed: number } | undefined;
+      if (options.rollbackOnError !== false && state.createdResources.length > 0) {
+        rollback = { attempted: state.createdResources.length, removed: 0 };
+        for (const resource of [...state.createdResources].reverse()) {
+          if (resource.target.removed === true || typeof resource.target.remove !== "function") continue;
+          try { resource.target.remove(); rollback.removed++; } catch { /* best effort */ }
+        }
+        logs.push({ level: "warn", args: [`Rollback attempted for ${rollback.attempted} created resource(s); removed ${rollback.removed}.`] });
+      }
       if (
+        !rollback &&
         shouldCommitUndo &&
         state.mutated &&
         !state.checkpointAttempted &&
@@ -335,13 +356,14 @@ export class SerialPluginExecutor {
         }
       }
       const errorObj = err instanceof Error ? err : new Error(String(err));
+      const errorPayload: RpcErrorPayload & { rolledBack?: { attempted: number; removed: number } } = {
+        name: errorObj.name || "Error", message: errorObj.message || String(err), stack: errorObj.stack,
+        ...(rollback ? { rolledBack: rollback } : {}),
+      };
       return {
         ok: false,
-        error: {
-          name: errorObj.name || "Error",
-          message: errorObj.message || String(err),
-          stack: errorObj.stack,
-        },
+        error: errorPayload,
+        ...(rollback ? { rolledBack: rollback } : {}),
         logs,
         durationMs: Date.now() - startedAt,
       };

@@ -294,4 +294,43 @@ describe("SerialPluginExecutor", () => {
     assert.equal(res.ok, false);
     assert.equal(undoCommitted, 1);
   });
+
+  it("rolls back newly created nodes and styles in reverse order on failure", async () => {
+    const removed: string[] = [];
+    const mockFigma = {
+      createFrame: () => ({ remove: () => removed.push("frame") }),
+      createText: () => ({ remove: () => removed.push("text") }),
+      createPaintStyle: () => ({ remove: () => removed.push("style") }),
+      commitUndo: () => assert.fail("rollback should not checkpoint"),
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `figma.createFrame(); figma.createText(); figma.createPaintStyle(); throw new Error("rollback");`, mockFigma, {});
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["style", "text", "frame"]);
+    if (!res.ok) assert.deepEqual((res.error as any).rolledBack, { attempted: 3, removed: 3 });
+  });
+
+  it("rolls back on timeout, supports opting out, protects queried nodes, and aliases helpers as figcp", async () => {
+    const removed: string[] = [];
+    let commits = 0;
+    const existing = { remove: () => removed.push("existing") };
+    const mockFigma = {
+      createFrame: () => ({ remove: () => removed.push("created") }),
+      getNodeById: () => existing,
+      commitUndo: () => { commits++; },
+    };
+    const executor = new SerialPluginExecutor();
+    const timeout = await executor.execute(`figma.createFrame(); await new Promise(() => {});`, mockFigma, {}, { timeoutMs: 10 });
+    assert.equal(timeout.ok, false);
+    assert.deepEqual(removed, ["created"]);
+    const optOut = await executor.execute(`figma.createFrame(); throw Error("keep");`, mockFigma, {}, { rollbackOnError: false });
+    assert.equal(optOut.ok, false);
+    assert.equal(commits, 1);
+    const existingFailure = await executor.execute(`figma.getNodeById("x"); throw Error("existing");`, mockFigma, {});
+    assert.equal(existingFailure.ok, false);
+    assert.deepEqual(removed, ["created"]);
+    const helpers = { hexToRgb: (x: string) => x };
+    const alias = await executor.execute(`return figcp.hexToRgb("#fff");`, {}, helpers);
+    assert.equal(alias.ok && alias.result, "#fff");
+  });
 });
