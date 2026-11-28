@@ -93,12 +93,24 @@ function formatLogArg(arg: unknown): string {
   }
 }
 
+interface ReparentedNodeRecord {
+  node: { id: string; type: string; parent?: unknown };
+  parent: {
+    children?: unknown[];
+    insertChild?: (index: number, child: unknown) => void;
+    appendChild?: (child: unknown) => void;
+    removed?: boolean;
+  };
+  index: number;
+}
+
 interface ExecutionState {
   aborted: boolean;
   mutated: boolean;
   mutatedOutsideCreatedResources: boolean;
   checkpointAttempted: boolean;
   createdResources: Array<{ kind: string; target: { remove?: () => void; removed?: boolean } }>;
+  reparentedNodes: ReparentedNodeRecord[];
 }
 
 const CREATION_METHODS = new Set([
@@ -161,7 +173,7 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
   const isCreatedTarget = (obj: object): boolean =>
     state.createdResources.some((resource) => resource.target === obj);
 
-  const isNodeLike = (value: unknown): value is { id: string; type: string } =>
+  const isNodeLike = (value: unknown): value is { id: string; type: string; parent?: unknown } =>
     Boolean(
       value &&
       typeof value === "object" &&
@@ -169,17 +181,36 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
       typeof (value as { type?: unknown }).type === "string",
     );
 
+  const functionCache = new WeakMap<
+    object,
+    Map<string, WeakMap<(...args: unknown[]) => unknown, (...args: unknown[]) => unknown>>
+  >();
+
   const wrapFunction = (
     value: (...args: unknown[]) => unknown,
     propName: string,
     owner: object,
-  ): ((...args: unknown[]) => unknown) =>
-    (...args: unknown[]) => {
+  ): ((...args: unknown[]) => unknown) => {
+    let byProperty = functionCache.get(owner);
+    if (!byProperty) {
+      byProperty = new Map();
+      functionCache.set(owner, byProperty);
+    }
+    let byFunction = byProperty.get(propName);
+    if (!byFunction) {
+      byFunction = new WeakMap();
+      byProperty.set(propName, byFunction);
+    }
+    const cached = byFunction.get(value);
+    if (cached) return cached;
+
+    const wrapped = (...args: unknown[]) => {
       if (state.aborted) {
         throw new Error("Plugin script aborted after timeout");
       }
       const argMemo = new WeakMap<object, unknown>();
       const unwrappedArgs = args.map((arg) => unwrap(arg, argMemo));
+      const reparentRecords: ReparentedNodeRecord[] = [];
       if (MUTATING_METHOD_RE.test(propName)) {
         state.mutated = true;
         const reparentsExistingNode =
@@ -191,8 +222,25 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         ) {
           state.mutatedOutsideCreatedResources = true;
         }
+        if (REPARENT_METHODS.has(propName) && isCreatedTarget(owner)) {
+          for (const arg of unwrappedArgs) {
+            if (!isNodeLike(arg) || isCreatedTarget(arg)) continue;
+            const parent = arg.parent;
+            if (!parent || typeof parent !== "object") continue;
+            const children = (parent as { children?: unknown }).children;
+            reparentRecords.push({
+              node: arg,
+              parent: parent as ReparentedNodeRecord["parent"],
+              index: Array.isArray(children) ? children.indexOf(arg) : -1,
+            });
+          }
+        }
       }
-      const res = value.apply(owner, unwrappedArgs);
+      if (reparentRecords.length > 0) {
+        state.reparentedNodes.push(...reparentRecords);
+      }
+      const receiver = Array.isArray(owner) ? cache.get(owner) ?? owner : owner;
+      const res = value.apply(receiver, unwrappedArgs);
       if (CREATION_METHODS.has(propName) && res && typeof res === "object" && typeof (res as { remove?: unknown }).remove === "function") {
         const kind = /Style/.test(propName) ? "style" : /VariableCollection/.test(propName) ? "collection" : /Variable/.test(propName) ? "variable" : "node";
         if (!state.createdResources.some((r) => r.target === res)) {
@@ -209,17 +257,30 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
       }
       return wrap(res);
     };
+    byFunction.set(value, wrapped);
+    return wrapped;
+  };
+
+  const wrapPropertyValue = (value: unknown, prop: PropertyKey, owner: object): unknown =>
+    typeof value === "function"
+      ? wrapFunction(value as (...args: unknown[]) => unknown, String(prop), owner)
+      : wrap(value);
 
   const wrap = (obj: unknown): unknown => {
     if (obj === null || typeof obj !== "object") return obj;
+    let rawObj: object = obj;
+    while (proxyToTarget.has(rawObj)) {
+      rawObj = proxyToTarget.get(rawObj) as object;
+    }
+    if (rawObj !== obj) return wrap(rawObj);
     if (obj instanceof Uint8Array || obj instanceof Promise) return obj;
     if (cache.has(obj)) return cache.get(obj);
 
     const isArray = Array.isArray(obj);
-    // Proxy an empty facade for native objects. QuickJS exposes several
-    // non-configurable, non-writable properties; proxying the native object
-    // itself forces us to return those values raw and bypass mutation guards.
-    const proxyTarget: object = isArray ? obj : {};
+    // Proxy a mutable facade for native objects and arrays. QuickJS exposes
+    // non-configurable, non-writable properties; proxying those values forces
+    // invariant-safe raw returns that bypass mutation guards.
+    const proxyTarget: object = isArray ? obj.slice() : {};
     const handler: ProxyHandler<object> = {
       get(_innerTarget, prop) {
         if (state.aborted) {
@@ -242,6 +303,31 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         }
         return Reflect.set(obj, prop, unwrap(newValue), obj);
       },
+      defineProperty(_innerTarget, prop, descriptor) {
+        if (state.aborted) {
+          throw new Error("Plugin script aborted after timeout");
+        }
+        state.mutated = true;
+        if (!isCreatedTarget(obj)) {
+          state.mutatedOutsideCreatedResources = true;
+        }
+        const rawDescriptor =
+          "value" in descriptor
+            ? { ...descriptor, value: unwrap(descriptor.value) }
+            : descriptor;
+        const defined = Reflect.defineProperty(obj, prop, rawDescriptor);
+        if (defined) {
+          const currentDescriptor = Reflect.getOwnPropertyDescriptor(obj, prop);
+          const targetDescriptor =
+            "value" in rawDescriptor
+              ? { ...rawDescriptor, value: wrapPropertyValue(rawDescriptor.value, prop, obj) }
+              : currentDescriptor && "value" in currentDescriptor
+                ? { ...rawDescriptor, value: wrapPropertyValue(currentDescriptor.value, prop, obj) }
+                : rawDescriptor;
+          Reflect.defineProperty(_innerTarget, prop, targetDescriptor);
+        }
+        return defined;
+      },
       has(_innerTarget, prop) {
         return prop in obj;
       },
@@ -253,7 +339,9 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         if (!isCreatedTarget(obj)) {
           state.mutatedOutsideCreatedResources = true;
         }
-        return Reflect.deleteProperty(obj, prop);
+        const deleted = Reflect.deleteProperty(obj, prop);
+        if (deleted) Reflect.deleteProperty(_innerTarget, prop);
+        return deleted;
       },
       getOwnPropertyDescriptor(_innerTarget, prop) {
         if (state.aborted) {
@@ -261,34 +349,72 @@ function createGuardedFigmaProxy<T>(target: T, state: ExecutionState): T {
         }
         const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
         if (!desc) return undefined;
+        const targetDescriptor = Reflect.getOwnPropertyDescriptor(_innerTarget, prop);
+        const configurable = targetDescriptor
+          ? targetDescriptor.configurable
+          : isArray
+            ? desc.configurable
+            : true;
         if (!("value" in desc)) {
-          return isArray ? desc : { ...desc, configurable: true };
+          return { ...desc, configurable };
         }
-        const wrappedValue =
-          typeof desc.value === "function"
-            ? wrapFunction(desc.value as (...args: unknown[]) => unknown, String(prop), obj)
-            : wrap(desc.value);
-        // Array proxies retain the native array as their target, so a frozen
-        // non-configurable/non-writable slot must keep the exact raw value.
-        if (isArray && !desc.configurable && !desc.writable && wrappedValue !== desc.value) {
-          return desc;
-        }
+        const wrappedValue = wrapPropertyValue(desc.value, prop, obj);
         return {
           ...desc,
-          ...(isArray ? {} : { configurable: true }),
+          configurable,
           value: wrappedValue,
         };
       },
     };
 
+    handler.ownKeys = () => Reflect.ownKeys(obj);
+    handler.preventExtensions = (_innerTarget) => {
+      if (state.aborted) {
+        throw new Error("Plugin script aborted after timeout");
+      }
+      state.mutated = true;
+      if (!isCreatedTarget(obj)) {
+        state.mutatedOutsideCreatedResources = true;
+      }
+      for (const key of Reflect.ownKeys(_innerTarget)) {
+        if (Reflect.getOwnPropertyDescriptor(obj, key)) continue;
+        const targetDescriptor = Reflect.getOwnPropertyDescriptor(_innerTarget, key);
+        if (targetDescriptor && !targetDescriptor.configurable) return false;
+        if (!Reflect.deleteProperty(_innerTarget, key)) return false;
+      }
+      for (const key of Reflect.ownKeys(obj)) {
+        const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+        if (!desc) continue;
+        const targetDescriptor =
+          "value" in desc
+            ? { ...desc, value: wrapPropertyValue(desc.value, key, obj) }
+            : desc;
+        if (!Reflect.defineProperty(_innerTarget, key, targetDescriptor)) return false;
+      }
+      if (!Reflect.setPrototypeOf(_innerTarget, Reflect.getPrototypeOf(obj))) return false;
+      if (!Reflect.preventExtensions(obj)) return false;
+      return Reflect.preventExtensions(_innerTarget);
+    };
     if (!isArray) {
-      handler.ownKeys = () => Reflect.ownKeys(obj);
       handler.getPrototypeOf = () => Reflect.getPrototypeOf(obj);
     }
 
     const proxy = new Proxy(proxyTarget, handler);
     cache.set(obj, proxy);
     proxyToTarget.set(proxy, obj);
+    if (isArray) {
+      for (const key of Reflect.ownKeys(obj)) {
+        const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+        if (!desc || desc.configurable) continue;
+        Reflect.defineProperty(
+          proxyTarget,
+          key,
+          "value" in desc
+            ? { ...desc, value: wrapPropertyValue(desc.value, key, obj) }
+            : desc,
+        );
+      }
+    }
     return proxy;
   };
 
@@ -336,6 +462,7 @@ export class SerialPluginExecutor {
       mutatedOutsideCreatedResources: false,
       checkpointAttempted: false,
       createdResources: [],
+      reparentedNodes: [],
     };
     const origLog = console.log;
     const origWarn = console.warn;
@@ -418,7 +545,41 @@ export class SerialPluginExecutor {
       };
     } catch (err) {
       let rollback: { attempted: number; removed: number } | undefined;
-      if (options.rollbackOnError !== false && state.createdResources.length > 0) {
+      let reparentRestoreFailed = false;
+      if (options.rollbackOnError !== false && state.reparentedNodes.length > 0) {
+        let restored = 0;
+        let failed = 0;
+        for (const record of [...state.reparentedNodes].reverse()) {
+          try {
+            if (record.parent.removed === true) throw new Error("Original parent was removed");
+            if (record.node.parent !== record.parent) {
+              const children = Array.isArray(record.parent.children) ? record.parent.children : [];
+              const index = record.index >= 0 ? Math.min(record.index, children.length) : children.length;
+              if (typeof record.parent.insertChild === "function") {
+                record.parent.insertChild(index, record.node);
+              } else if (typeof record.parent.appendChild === "function") {
+                record.parent.appendChild(record.node);
+              } else {
+                throw new Error("Original parent cannot accept children");
+              }
+            }
+            if (record.node.parent !== record.parent) throw new Error("Original parent was not restored");
+            restored++;
+          } catch {
+            failed++;
+          }
+        }
+        reparentRestoreFailed = failed > 0;
+        logs.push({
+          level: "warn",
+          args: [`Reparent rollback restored ${restored} existing node(s); failed ${failed}.`],
+        });
+      }
+      if (
+        options.rollbackOnError !== false &&
+        state.createdResources.length > 0 &&
+        !reparentRestoreFailed
+      ) {
         rollback = { attempted: 0, removed: 0 };
         for (const resource of [...state.createdResources].reverse()) {
           if (resource.target.removed === true || typeof resource.target.remove !== "function") continue;
@@ -431,6 +592,11 @@ export class SerialPluginExecutor {
           }
         }
         logs.push({ level: "warn", args: [`Rollback attempted for ${rollback.attempted} created resource(s); removed ${rollback.removed}.`] });
+      } else if (reparentRestoreFailed) {
+        logs.push({
+          level: "warn",
+          args: ["Skipped created-resource rollback because an existing node could not be restored safely."],
+        });
       }
       const mutationsRemain =
         !rollback ||

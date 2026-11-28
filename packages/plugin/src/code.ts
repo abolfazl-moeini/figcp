@@ -270,6 +270,7 @@ figma.ui.onmessage = async (msg: unknown) => {
           handleGetDesignContext(figma, {
             nodeId: typeof params.nodeId === "string" ? params.nodeId : undefined,
             maxDepth: typeof params.maxDepth === "number" ? params.maxDepth : undefined,
+            maxNodes: typeof params.maxNodes === "number" ? params.maxNodes : undefined,
             includeScreenshot:
               typeof params.includeScreenshot === "boolean" ? params.includeScreenshot : undefined,
             screenshotScale:

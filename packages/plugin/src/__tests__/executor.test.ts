@@ -424,11 +424,43 @@ describe("SerialPluginExecutor", () => {
     assert.equal(commits, 1);
   });
 
-  it("checkpoints existing nodes reparented into created containers", async () => {
+  it("restores existing nodes before removing created containers", async () => {
     const removed: string[] = [];
     let commits = 0;
-    const existing = { id: "1:1", type: "FRAME", name: "existing" };
-    const created = { appendChild: () => {}, remove: () => removed.push("created") };
+    const existingParent: any = {
+      children: [] as any[],
+      insertChild(index: number, child: any) {
+        if (child.parent && child.parent !== this && Array.isArray(child.parent.children)) {
+          const parentIndex = child.parent.children.indexOf(child);
+          if (parentIndex >= 0) child.parent.children.splice(parentIndex, 1);
+        }
+        const currentIndex = this.children.indexOf(child);
+        if (currentIndex >= 0) this.children.splice(currentIndex, 1);
+        this.children.splice(index, 0, child);
+        child.parent = this;
+      },
+    };
+    const existing: any = { id: "1:1", type: "FRAME", name: "existing", parent: existingParent };
+    existingParent.children.push(existing);
+    const created: any = {
+      id: "1:2",
+      type: "FRAME",
+      children: [] as any[],
+      appendChild(child: any) {
+        if (child.parent && Array.isArray(child.parent.children)) {
+          const oldIndex = child.parent.children.indexOf(child);
+          if (oldIndex >= 0) child.parent.children.splice(oldIndex, 1);
+        }
+        child.parent = this;
+        this.children.push(child);
+      },
+      remove() {
+        removed.push("created");
+        for (const child of this.children) child.removed = true;
+        this.children = [];
+        this.removed = true;
+      },
+    };
     const mockFigma = {
       getNodeById: () => existing,
       createFrame: () => created,
@@ -444,7 +476,124 @@ describe("SerialPluginExecutor", () => {
     );
     assert.equal(res.ok, false);
     assert.deepEqual(removed, ["created"]);
+    assert.equal(existing.parent, existingParent);
+    assert.deepEqual(existingParent.children, [existing]);
+    assert.equal(existing.removed, undefined);
     assert.equal(commits, 1);
+    if (!res.ok) assert.deepEqual((res.error as any).rolledBack, { attempted: 1, removed: 1 });
+  });
+
+  it("restores an existing node when a reparent mutates before throwing", async () => {
+    const removed: string[] = [];
+    const originalParent: any = {
+      children: [] as any[],
+      insertChild(index: number, child: any) {
+        if (child.parent && Array.isArray(child.parent.children)) {
+          child.parent.children.splice(child.parent.children.indexOf(child), 1);
+        }
+        child.parent = this;
+        this.children.splice(index, 0, child);
+      },
+    };
+    const existing: any = { id: "1:1", type: "FRAME", parent: originalParent };
+    originalParent.children.push(existing);
+    const created: any = {
+      id: "1:2",
+      type: "FRAME",
+      children: [] as any[],
+      appendChild(child: any) {
+        if (child.parent && Array.isArray(child.parent.children)) {
+          child.parent.children.splice(child.parent.children.indexOf(child), 1);
+        }
+        child.parent = this;
+        this.children.push(child);
+        throw new Error("append failed after reparent");
+      },
+      remove() {
+        removed.push("created");
+        for (const child of this.children) child.removed = true;
+        this.children = [];
+        this.removed = true;
+      },
+    };
+    const mockFigma = {
+      getNodeById: () => existing,
+      createFrame: () => created,
+      commitUndo: () => {},
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const frame = figma.createFrame();
+       frame.appendChild(node);`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["created"]);
+    assert.equal(existing.parent, originalParent);
+    assert.deepEqual(originalParent.children, [existing]);
+    assert.equal(existing.removed, undefined);
+  });
+
+  it("restores nested reparents in reverse order before rollback", async () => {
+    const removed: string[] = [];
+    const existingParent: any = {
+      children: [] as any[],
+      insertChild(index: number, child: any) {
+        if (child.parent && child.parent !== this && Array.isArray(child.parent.children)) {
+          const parentIndex = child.parent.children.indexOf(child);
+          if (parentIndex >= 0) child.parent.children.splice(parentIndex, 1);
+        }
+        const currentIndex = this.children.indexOf(child);
+        if (currentIndex >= 0) this.children.splice(currentIndex, 1);
+        this.children.splice(index, 0, child);
+        child.parent = this;
+      },
+    };
+    const existing: any = { id: "1:1", type: "FRAME", parent: existingParent };
+    existingParent.children.push(existing);
+    const makeFrame = (id: string): any => ({
+      id,
+      type: "FRAME",
+      children: [] as any[],
+      appendChild(child: any) {
+        if (child.parent && Array.isArray(child.parent.children)) {
+          const oldIndex = child.parent.children.indexOf(child);
+          if (oldIndex >= 0) child.parent.children.splice(oldIndex, 1);
+        }
+        child.parent = this;
+        this.children.push(child);
+      },
+      remove() {
+        removed.push(id);
+        for (const child of this.children) child.removed = true;
+        this.children = [];
+        this.removed = true;
+      },
+    });
+    const first = makeFrame("1:2");
+    const second = makeFrame("1:3");
+    let createdCount = 0;
+    const mockFigma = {
+      getNodeById: () => existing,
+      createFrame: () => (++createdCount === 1 ? first : second),
+      commitUndo: () => {},
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const first = figma.createFrame();
+       first.appendChild(node);
+       const second = figma.createFrame();
+       second.appendChild(node);
+       throw new Error("nested reparent rollback");`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, false);
+    assert.deepEqual(removed, ["1:3", "1:2"]);
+    assert.equal(existing.parent, existingParent);
+    assert.deepEqual(existingParent.children, [existing]);
+    assert.equal(existing.removed, undefined);
   });
 
   it("unwraps repeated shared references throughout native arguments", async () => {
@@ -513,6 +662,143 @@ describe("SerialPluginExecutor", () => {
     );
     assert.equal(res.ok, true);
     assert.equal(child.name, "after");
+    assert.equal(commits, 1);
+  });
+
+  it("guards Object.defineProperty mutations on native node facades", async () => {
+    let commits = 0;
+    const node = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.defineProperty(node, "name", { value: "after", writable: true, enumerable: true, configurable: true });
+       return node.name;`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.equal(res.result, "after");
+    assert.equal(node.name, "after");
+    assert.equal(commits, 1);
+  });
+
+  it("guards array iteration callbacks and preserves proxy identity", async () => {
+    let commits = 0;
+    const child = { id: "1:2", type: "TEXT", name: "before" };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       node.children.forEach((child) => { child.name = "after"; });
+       return [node.children[0].name, node.children.map((child) => child)[0] === node.children[0]];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, ["after", true]);
+    assert.equal(child.name, "after");
+    assert.equal(commits, 1);
+  });
+
+  it("supports Object.freeze on native node facades without proxy invariant errors", async () => {
+    let commits = 0;
+    const node = { id: "1:1", type: "FRAME", name: "before" };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.freeze(node);
+       return [node.name, Object.isFrozen(node)];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, ["before", true]);
+    assert.equal(Object.isFrozen(node), true);
+    assert.equal(commits, 1);
+  });
+
+  it("preserves guarded function identity on frozen native facades", async () => {
+    let commits = 0;
+    const rename = () => "renamed";
+    const node = { id: "1:1", type: "FRAME", name: "before", rename };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       Object.freeze(node);
+       const descriptor = Object.getOwnPropertyDescriptor(node, "rename");
+       return [
+         node.rename === node.rename,
+         descriptor.value === node.rename,
+         node.rename()
+       ];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, [true, true, "renamed"]);
+    assert.equal(Object.isFrozen(node), true);
+    assert.equal(commits, 1);
+  });
+
+  it("preserves guarded function identity in frozen arrays", async () => {
+    let commits = 0;
+    const callback = () => "called";
+    const node = { id: "1:1", type: "FRAME", callbacks: [callback] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const callbacks = Object.freeze(node.callbacks);
+       const descriptor = Object.getOwnPropertyDescriptor(callbacks, 0);
+       return [
+         callbacks[0] === callbacks[0],
+         descriptor.value === callbacks[0],
+         callbacks[0]()
+       ];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, [true, true, "called"]);
+    assert.equal(Object.isFrozen(node.callbacks), true);
+    assert.equal(commits, 1);
+  });
+
+  it("guards frozen array elements without violating proxy invariants", async () => {
+    let commits = 0;
+    const child = { id: "1:2", type: "TEXT", name: "before" };
+    const node = { id: "1:1", type: "FRAME", children: [child] };
+    const mockFigma = {
+      getNodeById: () => node,
+      commitUndo: () => { commits++; },
+    };
+    const res = await new SerialPluginExecutor().execute(
+      `const node = figma.getNodeById("1:1");
+       const children = Object.freeze(node.children);
+       const descriptor = Object.getOwnPropertyDescriptor(children, 0);
+       descriptor.value.name = "after";
+       return [children[0].name, Object.isFrozen(children)];`,
+      mockFigma,
+      {},
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) assert.deepEqual(res.result, ["after", true]);
+    assert.equal(child.name, "after");
+    assert.equal(Object.isFrozen(node.children), true);
     assert.equal(commits, 1);
   });
 });
